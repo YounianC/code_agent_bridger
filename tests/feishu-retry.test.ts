@@ -1,5 +1,17 @@
 import { expect, test } from 'vitest';
-import { withRetry } from '../src/feishu/client.js';
+import { extractMessageText, withRetry } from '../src/feishu/client.js';
+
+test('extractMessageText: text / post-with-image / image-only', () => {
+  expect(extractMessageText('text', JSON.stringify({ text: '你好' }))).toBe('你好');
+  const post = JSON.stringify({ title: '', content: [
+    [{ tag: 'text', text: '带图消息的' }, { tag: 'text', text: '文字部分' }],
+    [{ tag: 'img', image_key: 'k1' }],
+    [{ tag: 'text', text: '第二行' }],
+  ] });
+  expect(extractMessageText('post', post)).toBe('带图消息的文字部分\n第二行');
+  expect(extractMessageText('image', JSON.stringify({ image_key: 'k1' }))).toBe('');
+  expect(extractMessageText('text', '{oops')).toBe('');
+});
 
 test('retries with backoff then succeeds', async () => {
   let n = 0;
