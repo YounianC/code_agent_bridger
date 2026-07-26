@@ -159,3 +159,18 @@ test('placeholder title is retried and card refreshed when first prompt appears'
   const updates = feishu.sent.filter(s => s.kind === 'update');
   expect(JSON.stringify(updates[updates.length - 1]?.content)).toContain('真正的首条消息');
 });
+
+test('bad stored titles (command-message/Caveat) are re-extracted on activity', async () => {
+  const projects = path.join(dir, 'projects', '-Users-me-app');
+  fs.mkdirSync(projects, { recursive: true });
+  const tp = path.join(projects, 'bad-1.jsonl');
+  fs.writeFileSync(tp,
+    JSON.stringify({ type: 'user', message: { role: 'user', content: '<command-message>xx</command-message>' } }) + '\n'
+    + JSON.stringify({ type: 'user', message: { role: 'user', content: '真实标题' } }) + '\n');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 'bad-1', transcript_path: tp, ppid: 42 });
+  await new Promise(r => setTimeout(r, 10));
+  reg.updateSession('bad-1', { title: '<command-message>xx</command-message>' }); // 模拟旧版本存的坏标题
+  daemon.handleTranscriptChange({ sessionId: 'bad-1', transcriptPath: tp });
+  await new Promise(r => setTimeout(r, 10));
+  expect(reg.getSession('bad-1')?.title).toBe('真实标题');
+});

@@ -17,6 +17,11 @@ import type { HookEvent, PermissionDecision, SessionRow } from './types.js';
 const PERMISSION_TIMEOUT_MS = 1_800_000;
 const PLACEHOLDER_TITLE = '新会话';
 
+// 占位或从命令/系统消息误抓的标题，允许后续活动时重新提取
+function isBadTitle(t: string | null): boolean {
+  return !t || t === PLACEHOLDER_TITLE || t.startsWith('<') || t.startsWith('Caveat:');
+}
+
 export interface DaemonDeps {
   cfg: BridgeConfig; registry: Registry; feishu: FeishuPort; probes?: Probes;
   now?: () => number; runFn?: typeof runResume; mcpEntry: string;
@@ -123,7 +128,7 @@ export class BridgeDaemon {
     const patch: Partial<SessionRow> = { lastActivityAt: now };
     if (pid != null) patch.pid = pid;
     const prevTitle = row.title;
-    if (!prevTitle || prevTitle === PLACEHOLDER_TITLE) {
+    if (isBadTitle(prevTitle)) {
       // 占位标题允许重试：会话刚创建时转录里可能还没有用户消息
       let title = PLACEHOLDER_TITLE;
       try {
@@ -265,7 +270,7 @@ export class BridgeDaemon {
   handleTranscriptChange(p: { sessionId: string; transcriptPath: string }): void {
     const row = this.reg.getSession(p.sessionId);
     if (!row) return;
-    if ((!row.rootMessageId || !row.title || row.title === PLACEHOLDER_TITLE) && row.state !== 'archived') {
+    if ((!row.rootMessageId || isBadTitle(row.title)) && row.state !== 'archived') {
       // 懒发卡片 / 补占位标题：第一次真实活动时处理
       this.registerSession(p.sessionId, row.transcriptPath, row.projectDir);
     }
