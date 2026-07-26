@@ -113,3 +113,17 @@ test('tier command updates tier and quiet suppresses assistant text', async () =
   runs[0].ev.onAssistantText('中间进度');
   expect(feishu.sent.length).toBe(before); // quiet 不推中间文本
 });
+
+test('recover registers existing transcripts without cards, card sent lazily on activity', async () => {
+  const projects = path.join(dir, 'projects', '-Users-me-app');
+  fs.mkdirSync(projects, { recursive: true });
+  const tp = path.join(projects, 'old-1.jsonl');
+  fs.writeFileSync(tp, JSON.stringify({ type: 'user', message: { role: 'user', content: '历史会话' } }) + '\n');
+  daemon.recover();
+  await new Promise(r => setTimeout(r, 10));
+  expect(reg.getSession('old-1')).toBeTruthy();
+  expect(feishu.sent.filter(s => s.kind === 'root').length).toBe(0); // 不发卡片
+  daemon.handleTranscriptChange({ sessionId: 'old-1', transcriptPath: tp });
+  await new Promise(r => setTimeout(r, 10));
+  expect(feishu.sent.filter(s => s.kind === 'root').length).toBe(1); // 有活动才发
+});

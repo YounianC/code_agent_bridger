@@ -76,7 +76,7 @@ export class BridgeDaemon {
     for (const h of this.handles.values()) h.stop();
   }
 
-  private recover(): void {
+  recover(): void {
     try {
       for (const projDir of fs.readdirSync(this.cfg.projectsDir)) {
         const abs = path.join(this.cfg.projectsDir, projDir);
@@ -87,7 +87,8 @@ export class BridgeDaemon {
           const sessionId = path.basename(f, '.jsonl');
           try {
             if (!this.reg.getSession(sessionId) && this.now() - fs.statSync(tp).mtimeMs < ARCHIVE_AFTER_MS) {
-              this.registerSession(sessionId, tp, abs);
+              // 存量会话只登记不发卡片，等下次真实活动再懒发，避免首次启动刷屏
+              this.registerSession(sessionId, tp, abs, undefined, false);
             }
           } catch { /* 单个文件异常不阻塞恢复 */ }
         }
@@ -105,14 +106,14 @@ export class BridgeDaemon {
 
   // ---- 会话注册（异步，带屏障） ----
 
-  private registerSession(sessionId: string, transcriptPath: string, projectDir: string, pid?: number): void {
-    const p = this.doRegister(sessionId, transcriptPath, projectDir, pid)
+  private registerSession(sessionId: string, transcriptPath: string, projectDir: string, pid?: number, sendCard = true): void {
+    const p = this.doRegister(sessionId, transcriptPath, projectDir, pid, sendCard)
       .catch(e => this.log(`register ${sessionId} failed: ${e}`));
     this.registrations.add(p);
     void p.finally(() => this.registrations.delete(p));
   }
 
-  private async doRegister(sessionId: string, transcriptPath: string, projectDir: string, pid?: number): Promise<void> {
+  private async doRegister(sessionId: string, transcriptPath: string, projectDir: string, pid?: number, sendCard = true): Promise<void> {
     const now = this.now();
     let row = this.reg.upsertSession({ sessionId, projectDir, transcriptPath, tier: this.cfg.defaultTier, now });
     const patch: Partial<SessionRow> = { lastActivityAt: now };
@@ -128,7 +129,7 @@ export class BridgeDaemon {
     }
     this.reg.updateSession(sessionId, patch);
     row = this.reg.getSession(sessionId)!;
-    if (!row.rootMessageId) {
+    if (sendCard && !row.rootMessageId) {
       const { messageId } = await this.feishu.sendRootCard(this.cfg.ownerOpenId, this.buildRootCard(row));
       this.reg.updateSession(sessionId, { rootMessageId: messageId, threadId: messageId });
     }
@@ -255,6 +256,10 @@ export class BridgeDaemon {
   handleTranscriptChange(p: { sessionId: string; transcriptPath: string }): void {
     const row = this.reg.getSession(p.sessionId);
     if (!row) return;
+    if (!row.rootMessageId && row.state !== 'archived') {
+      // 懒发卡片：登记过但没有卡片的会话，第一次真实活动时补发
+      this.registerSession(p.sessionId, row.transcriptPath, row.projectDir);
+    }
     const wasIdle = row.state !== 'bridge-running' && row.state !== 'archived'
       && effectiveState(row, this.now(), this.probes) === 'idle';
     this.reg.updateSession(p.sessionId, { lastActivityAt: this.now() });
