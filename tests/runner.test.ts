@@ -51,3 +51,15 @@ test('spawn failure (missing binary) reports error and resolves done', async () 
   await h.done; // 不应永远挂起
   expect(out.errors.join()).toContain('无法启动');
 }, 5000);
+
+test('permissionMode is passed to claude args', async () => {
+  let capturedArgs: string[] = [];
+  const spawnFn = ((cmd: string, args: string[], o: any) => {
+    capturedArgs = args;
+    return spawn(fake, [], { ...o, env: { ...process.env } });
+  }) as any;
+  await runResume({ sessionId: 's1', projectDir: process.cwd() }, 'x',
+    collect().ev,
+    { claudeBin: fake, bridgePort: 8747, mcpEntry: '/x/m.js', permissionMode: 'acceptEdits', spawnFn }).done;
+  expect(capturedArgs.join(' ')).toContain('--permission-mode acceptEdits');
+});

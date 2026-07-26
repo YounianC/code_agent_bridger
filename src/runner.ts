@@ -15,6 +15,7 @@ export interface RunHandle {
 export interface RunnerOpts {
   claudeBin: string; bridgePort: number; mcpEntry: string;
   timeoutMs?: number; spawnFn?: typeof nodeSpawn;
+  permissionMode?: 'default' | 'acceptEdits' | 'bypassPermissions';
 }
 
 function briefInput(input: any): string {
@@ -39,12 +40,15 @@ export function runResume(
     } },
   }));
 
-  const child = spawnFn(opts.claudeBin, [
+  const args = [
     '-p', prompt, '--resume', session.sessionId,
     '--output-format', 'stream-json', '--verbose',
     '--permission-prompt-tool', 'mcp__bridge__approve',
     '--mcp-config', mcpConfigPath,
-  ], { cwd: session.projectDir, stdio: ['ignore', 'pipe', 'pipe'] });
+  ];
+  const mode = opts.permissionMode ?? 'acceptEdits';
+  if (mode !== 'default') args.push('--permission-mode', mode);
+  const child = spawnFn(opts.claudeBin, args, { cwd: session.projectDir, stdio: ['ignore', 'pipe', 'pipe'] });
 
   let stderr = '';
   let gotResult = false;

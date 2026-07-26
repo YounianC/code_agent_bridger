@@ -8,6 +8,7 @@ export interface BridgeConfig {
   port: number; maxConcurrent: number; defaultTier: Tier;
   projectsDir: string; claudeBin: string; bridgeDir: string;
   queueWhenActive: boolean; // true 时本地活跃会话的飞书消息先排队；默认 false 直接投递
+  permissionMode: 'default' | 'acceptEdits' | 'bypassPermissions'; // headless 续跑的权限模式
 }
 
 export function defaultsFor(bridgeDir: string) {
@@ -16,6 +17,7 @@ export function defaultsFor(bridgeDir: string) {
     projectsDir: path.join(os.homedir(), '.claude', 'projects'),
     claudeBin: 'claude', bridgeDir,
     queueWhenActive: false,
+    permissionMode: 'acceptEdits' as const, // 文件编辑自动放行，Bash/危险操作仍走审批卡片
   };
 }
 

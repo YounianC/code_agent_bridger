@@ -390,7 +390,7 @@ export class BridgeDaemon {
           void this.feishu.replyCard(root, errorCard({ summary, stderrTail: rest.join('\n') })).catch(err => this.log(`replyCard failed: ${err}`));
         },
       },
-      { claudeBin: this.cfg.claudeBin, bridgePort: this.cfg.port, mcpEntry: this.mcpEntry },
+      { claudeBin: this.cfg.claudeBin, bridgePort: this.cfg.port, mcpEntry: this.mcpEntry, permissionMode: this.cfg.permissionMode },
     );
     this.handles.set(sessionId, handle);
     void handle.done.then(() => {
