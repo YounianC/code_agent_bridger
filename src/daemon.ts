@@ -9,7 +9,7 @@ import { BridgeServer } from './hooks/endpoint.js';
 import {
   ARCHIVE_AFTER_MS, decideDelivery, effectiveState, finalCheck, livePidProbe, type Probes,
 } from './state.js';
-import { readIncremental } from './transcript.js';
+import { extractCwd, readIncremental } from './transcript.js';
 import { runResume, type RunHandle } from './runner.js';
 import { startWatcher } from './watcher.js';
 import type { HookEvent, PermissionDecision, SessionRow } from './types.js';
@@ -327,13 +327,23 @@ export class BridgeDaemon {
     const prompt = this.reg.dequeueAllMerged(sessionId);
     if (!prompt) return;
 
+    // 自愈：watcher/恢复路径注册的会话 projectDir 是转录存储目录，resume 需要真实项目目录
+    let projectDir = row.projectDir;
+    if (projectDir === path.dirname(row.transcriptPath)) {
+      const real = extractCwd(row.transcriptPath);
+      if (real && real !== projectDir) {
+        this.reg.updateSession(sessionId, { projectDir: real });
+        projectDir = real;
+      }
+    }
+
     this.reg.updateSession(sessionId, { state: 'bridge-running' });
     this.refreshRootCard(this.reg.getSession(sessionId)!);
     const root = row.rootMessageId!;
     const tier = () => this.reg.getSession(sessionId)?.tier ?? 'normal';
 
     const handle = this.runFn(
-      { sessionId, projectDir: row.projectDir },
+      { sessionId, projectDir },
       prompt,
       {
         onAssistantText: t => {
@@ -343,7 +353,8 @@ export class BridgeDaemon {
           if (tier() === 'verbose') void this.feishu.replyText(root, `🔧 ${d}`).catch(() => {});
         },
         onResult: r => {
-          void this.feishu.replyMd(root, truncate(`${r.ok ? '✅' : '⚠️'} ${r.text}`)).catch(() => {});
+          const text = r.text || (r.ok ? '完成（无文字输出）' : '执行失败且无输出，常见原因：会话无法从项目目录恢复');
+          void this.feishu.replyMd(root, truncate(`${r.ok ? '✅' : '⚠️'} ${text}`)).catch(() => {});
         },
         onError: e => {
           const [summary, ...rest] = e.split('\n');

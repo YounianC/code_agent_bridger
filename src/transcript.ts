@@ -25,6 +25,25 @@ export function parseLines(text: string): { turns: TranscriptTurn[]; badLines: n
   return { turns, badLines };
 }
 
+// 转录每行都带真实 cwd 字段；watcher 注册的会话拿不到 hook 的 cwd，从这里补
+export function extractCwd(filePath: string): string | null {
+  try {
+    const size = fs.statSync(filePath).size;
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(Math.min(size, 65536));
+    fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    for (const line of buf.toString('utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const j = JSON.parse(line);
+        if (typeof j.cwd === 'string' && j.cwd) return j.cwd;
+      } catch { /* 半行或坏行 */ }
+    }
+  } catch { /* 文件不可读 */ }
+  return null;
+}
+
 export function readIncremental(filePath: string, fromOffset: number) {
   const stat = fs.statSync(filePath);
   if (stat.size <= fromOffset) return { turns: [], newOffset: fromOffset, badLines: 0 };

@@ -31,3 +31,13 @@ test('readIncremental consumes only complete lines and advances offset', () => {
   expect(r2.turns).toEqual([{ type: 'assistant', text: '好的，我看看。' }]);
   expect(readIncremental(f, r2.newOffset).turns).toEqual([]);
 });
+
+test('extractCwd finds real project dir from transcript lines', async () => {
+  const { extractCwd } = await import('../src/transcript.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-cwd-'));
+  const f = path.join(dir, 't.jsonl');
+  fs.writeFileSync(f, JSON.stringify({ type: 'summary', summary: 'x' }) + '\n'
+    + JSON.stringify({ type: 'user', cwd: '/real/app', message: { role: 'user', content: 'hi' } }) + '\n');
+  expect(extractCwd(f)).toBe('/real/app');
+  expect(extractCwd(path.join(dir, 'nope.jsonl'))).toBeNull();
+});

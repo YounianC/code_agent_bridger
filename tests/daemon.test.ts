@@ -188,3 +188,19 @@ test('Stop pushes user prompt together with assistant reply', async () => {
   expect(String(md?.content)).toContain('修复登录 bug');   // 用户的提问
   expect(String(md?.content)).toContain('我修好了');        // agent 的回复
 });
+
+test('delivery self-heals store-dir projectDir using transcript cwd', async () => {
+  const projects = path.join(dir, 'projects', '-Users-me-app');
+  fs.mkdirSync(projects, { recursive: true });
+  const tp = path.join(projects, 'cwd-1.jsonl');
+  fs.writeFileSync(tp, JSON.stringify({ type: 'user', cwd: '/real/app', message: { role: 'user', content: '任务' } }) + '\n');
+  daemon.recover(); // watcher/恢复路径注册：projectDir 会被记成转录存储目录
+  await new Promise(r => setTimeout(r, 10));
+  daemon.handleTranscriptChange({ sessionId: 'cwd-1', transcriptPath: tp }); // 触发懒发卡片
+  await new Promise(r => setTimeout(r, 10));
+  const root = reg.getSession('cwd-1')!.rootMessageId!;
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '继续', messageId: 'm1', rootId: root });
+  expect(runs.length).toBe(1);
+  expect(runs[0].sessionId).toBe('cwd-1');
+  expect(reg.getSession('cwd-1')?.projectDir).toBe('/real/app');
+});
