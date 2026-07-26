@@ -1,0 +1,82 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
+import { loadConfig, saveConfig } from './config.js';
+import { Registry } from './db.js';
+import { BridgeDaemon } from './daemon.js';
+import { FeishuClient } from './feishu/client.js';
+import { mergeHooks } from './install-hooks.js';
+
+const bridgeDir = path.join(os.homedir(), '.bridge');
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+async function setup() {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const appId = (await rl.question('飞书 App ID: ')).trim();
+  const appSecret = (await rl.question('飞书 App Secret: ')).trim();
+  const ownerOpenId = (await rl.question('你的 open_id (ou_...): ')).trim();
+  rl.close();
+  saveConfig({ appId, appSecret, ownerOpenId }, bridgeDir);
+  const feishu = new FeishuClient({ appId, appSecret });
+  const { messageId } = await feishu.sendRootCard(ownerOpenId, {
+    header: { title: { tag: 'plain_text', content: '✅ bridge 配置成功' }, template: 'green' },
+    elements: [{ tag: 'div', text: { tag: 'lark_md', content: '收到这条消息说明配置正确。' } }],
+  });
+  console.log(`配置已保存，测试消息已发送（${messageId}）`);
+}
+
+function installHooks() {
+  fs.mkdirSync(bridgeDir, { recursive: true });
+  fs.copyFileSync(path.join(here, '..', 'assets', 'hook.js'), path.join(bridgeDir, 'hook.js'));
+  const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
+  const settings = fs.existsSync(settingsPath) ? JSON.parse(fs.readFileSync(settingsPath, 'utf8')) : {};
+  const hookCmd = `node ${path.join(bridgeDir, 'hook.js')}`;
+  fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+  fs.writeFileSync(settingsPath, JSON.stringify(mergeHooks(settings, hookCmd), null, 2));
+  console.log('hooks 已写入 ~/.claude/settings.json（幂等）');
+}
+
+async function start() {
+  const cfg = loadConfig(bridgeDir);
+  const logPath = path.join(bridgeDir, 'bridge.log');
+  const log = (s: string) => {
+    const line = `[${new Date().toISOString()}] ${s}`;
+    console.log(line);
+    try { fs.appendFileSync(logPath, line + '\n'); } catch {}
+  };
+  const daemon = new BridgeDaemon({
+    cfg,
+    registry: new Registry(path.join(bridgeDir, 'bridge.db')),
+    feishu: new FeishuClient(cfg),
+    mcpEntry: path.join(here, 'permission-mcp.js'),
+    log,
+  });
+  await daemon.start();
+  log(`bridged 已启动，端口 ${cfg.port}`);
+  process.on('SIGINT', async () => { await daemon.stop(); process.exit(0); });
+  process.on('SIGTERM', async () => { await daemon.stop(); process.exit(0); });
+}
+
+async function status() {
+  const cfg = loadConfig(bridgeDir);
+  try {
+    const res = await fetch(`http://127.0.0.1:${cfg.port}/status`);
+    console.log(JSON.stringify(await res.json(), null, 2));
+  } catch { console.log('daemon 未运行'); }
+}
+
+function logs() {
+  const p = path.join(bridgeDir, 'bridge.log');
+  if (!fs.existsSync(p)) { console.log('暂无日志'); return; }
+  console.log(fs.readFileSync(p, 'utf8').split('\n').slice(-50).join('\n'));
+}
+
+const cmd = process.argv[2];
+const commands: Record<string, () => void | Promise<void>> = {
+  setup, 'install-hooks': installHooks, start, status, logs,
+};
+if (cmd && commands[cmd]) { await commands[cmd](); }
+else { console.log('用法: bridge <setup|install-hooks|start|status|logs>'); process.exit(cmd ? 1 : 0); }
