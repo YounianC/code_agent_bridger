@@ -288,3 +288,27 @@ test('result identical to last streamed assistant text is pushed only once', asy
   const hits = feishu.sent.filter(s => s.kind === 'replyMd' && String(s.content).includes('答案正文'));
   expect(hits.length).toBe(1);
 });
+
+test('incoming text gets a reaction receipt', async () => {
+  const tp = transcriptWith('x');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '干活', messageId: 'om_msg1', rootId: 'om_1' });
+  expect(feishu.reactions).toEqual([{ messageId: 'om_msg1', emoji: 'THUMBSUP' }]);
+});
+
+test('card action updates card in place; second tap is a no-op', async () => {
+  const tp = transcriptWith('x');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: 'go', messageId: 'm1', rootId: 'om_1' });
+  const pending = daemon.handlePermissionRequest({ sessionId: 's1', toolName: 'Bash', input: { command: 'x' } });
+  await new Promise(r => setTimeout(r, 10));
+  const cardStr = JSON.stringify(feishu.sent.filter(s => s.kind === 'replyCard').pop()!.content);
+  const requestId = cardStr.match(/"requestId":"(\w+)"/)![1];
+  await daemon.handleCardAction({ openId: 'ou_me', messageId: 'om_card', value: { action: 'permission', requestId, decision: 'allow' } });
+  await pending;
+  const updates = feishu.sent.filter(s => s.kind === 'update' && s.target === 'om_card');
+  expect(updates.length).toBe(1);
+  expect(JSON.stringify(updates[0].content)).toContain('已允许');
+  await daemon.handleCardAction({ openId: 'ou_me', messageId: 'om_card', value: { action: 'permission', requestId, decision: 'deny' } });
+  expect(feishu.sent.filter(s => s.kind === 'update' && s.target === 'om_card').length).toBe(1); // 重复点击不再更新
+});

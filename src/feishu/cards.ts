@@ -62,6 +62,14 @@ export function choiceCard(p: { requestId: string; question: string; options: Ch
   };
 }
 
+// 审批/选择卡片点击后原地替换成的终态卡片（收起按钮，防止忘记点没点过）
+export function resolvedCard(p: { title: string; ok: boolean; detail?: string }): object {
+  return {
+    header: { title: { tag: 'plain_text', content: p.title }, template: p.ok ? 'green' : 'grey' },
+    elements: [{ tag: 'div', text: { tag: 'lark_md', content: p.detail ? truncate(p.detail, 400) : '已处理' } }],
+  };
+}
+
 export function errorCard(p: { summary: string; stderrTail: string }): object {
   return {
     header: { title: { tag: 'plain_text', content: '❌ 轮次失败' }, template: 'red' },

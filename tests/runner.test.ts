@@ -63,3 +63,18 @@ test('permissionMode is passed to claude args', async () => {
     { claudeBin: fake, bridgePort: 8747, mcpEntry: '/x/m.js', permissionMode: 'acceptEdits', spawnFn }).done;
   expect(capturedArgs.join(' ')).toContain('--permission-mode acceptEdits');
 });
+
+test('auto mode allows Bash wholesale but keeps the permission prompt tool', async () => {
+  let capturedArgs: string[] = [];
+  const spawnFn = ((cmd: string, args: string[], o: any) => {
+    capturedArgs = args;
+    return spawn(fake, [], { ...o, env: { ...process.env } });
+  }) as any;
+  await runResume({ sessionId: 's1', projectDir: process.cwd() }, 'x',
+    collect().ev,
+    { claudeBin: fake, bridgePort: 8747, mcpEntry: '/x/m.js', permissionMode: 'auto', spawnFn }).done;
+  const joined = capturedArgs.join(' ');
+  expect(joined).toContain('--permission-mode acceptEdits');
+  expect(joined).toContain('--allowedTools Bash,WebFetch,WebSearch');
+  expect(joined).toContain('--permission-prompt-tool mcp__bridge__approve'); // 选择卡片仍可用
+});

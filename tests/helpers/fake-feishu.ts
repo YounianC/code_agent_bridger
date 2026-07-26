@@ -4,6 +4,7 @@ export class FakeFeishu implements FeishuPort {
   sent: Array<{ kind: 'root' | 'update' | 'replyText' | 'replyMd' | 'replyCard'; target: string; content: object | string }> = [];
   private msgHandlers: Array<(m: IncomingMessage) => void> = [];
   private actionHandlers: Array<(a: CardAction) => void> = [];
+  reactions: Array<{ messageId: string; emoji: string }> = [];
   private seq = 0;
 
   async start() {}
@@ -25,6 +26,9 @@ export class FakeFeishu implements FeishuPort {
   async replyCard(root: string, card: object) {
     this.sent.push({ kind: 'replyCard', target: root, content: card });
     return { messageId: `om_${++this.seq}` };
+  }
+  async addReaction(messageId: string, emoji: string) {
+    this.reactions.push({ messageId, emoji });
   }
   onMessage(h: (m: IncomingMessage) => void) { this.msgHandlers.push(h); }
   onCardAction(h: (a: CardAction) => void) { this.actionHandlers.push(h); }

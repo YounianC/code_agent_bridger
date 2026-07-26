@@ -15,7 +15,7 @@ export interface RunHandle {
 export interface RunnerOpts {
   claudeBin: string; bridgePort: number; mcpEntry: string;
   timeoutMs?: number; spawnFn?: typeof nodeSpawn;
-  permissionMode?: 'default' | 'acceptEdits' | 'bypassPermissions';
+  permissionMode?: 'auto' | 'default' | 'acceptEdits' | 'bypassPermissions';
 }
 
 function briefInput(input: any): string {
@@ -46,8 +46,14 @@ export function runResume(
     '--permission-prompt-tool', 'mcp__bridge__approve',
     '--mcp-config', mcpConfigPath,
   ];
-  const mode = opts.permissionMode ?? 'acceptEdits';
-  if (mode !== 'default') args.push('--permission-mode', mode);
+  const mode = opts.permissionMode ?? 'auto';
+  if (mode === 'auto') {
+    // 对齐 GUI 的 auto 体验：编辑与常规工具全放行；AskUserQuestion 不在白名单内，
+    // 仍会经 --permission-prompt-tool 变成飞书选择卡片
+    args.push('--permission-mode', 'acceptEdits', '--allowedTools', 'Bash,WebFetch,WebSearch');
+  } else if (mode !== 'default') {
+    args.push('--permission-mode', mode);
+  }
   const child = spawnFn(opts.claudeBin, args, { cwd: session.projectDir, stdio: ['ignore', 'pipe', 'pipe'] });
 
   let stderr = '';

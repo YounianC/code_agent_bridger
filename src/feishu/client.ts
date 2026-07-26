@@ -87,6 +87,14 @@ export class FeishuClient implements FeishuPort {
     return { messageId: res.data.message_id as string };
   }
 
+  async addReaction(messageId: string, emoji: string) {
+    // 回执尽力而为，不重试不阻塞
+    await (this.client.im as any).messageReaction.create({
+      path: { message_id: messageId },
+      data: { reaction_type: { emoji_type: emoji } },
+    });
+  }
+
   onMessage(h: (m: IncomingMessage) => void) { this.msgHandlers.push(h); }
   onCardAction(h: (a: CardAction) => void) { this.actionHandlers.push(h); }
 }

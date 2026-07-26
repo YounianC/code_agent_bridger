@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { BridgeConfig } from './config.js';
 import { Registry } from './db.js';
 import type { CardAction, FeishuPort, IncomingMessage } from './feishu/port.js';
-import { choiceCard, decisionCard, errorCard, rootCard, truncate } from './feishu/cards.js';
+import { choiceCard, decisionCard, errorCard, resolvedCard, rootCard, truncate } from './feishu/cards.js';
 import { parseIncoming } from './feishu/commands.js';
 import { BridgeServer } from './hooks/endpoint.js';
 import {
@@ -287,6 +287,7 @@ export class BridgeDaemon {
         return;
       }
       case 'text': {
+        void this.feishu.addReaction(m.messageId, 'THUMBSUP').catch(() => {}); // 回执：已收到
         this.reg.enqueue(row.sessionId, cmd.text, this.now());
         const decision = decideDelivery(this.reg.getSession(row.sessionId)!, this.now(), this.probes);
         if (decision === 'deliver') await this.tryDeliver(row.sessionId);
@@ -313,16 +314,26 @@ export class BridgeDaemon {
     }
     if (v.action === 'choice' && v.requestId && v.label) {
       // 点选选项：以带消息的 deny 把选择传回 agent（headless 下无法真正填充交互式问答）
-      this.resolvePermission(v.requestId, {
+      const applied = this.resolvePermission(v.requestId, {
         behavior: 'deny',
         message: `用户已在飞书上选择：「${v.label}」。请按该选择继续执行，不要重复询问。`,
       });
+      if (applied) void this.feishu.updateCard(a.messageId, resolvedCard({ title: `✅ 已选择：${v.label}`, ok: true })).catch(() => {});
       return;
     }
     if (v.action === 'permission' && v.requestId) {
-      if (v.decision === 'allow') this.resolvePermission(v.requestId, { behavior: 'allow' });
-      else if (v.decision === 'deny-explain') this.resolvePermission(v.requestId, { behavior: 'deny', message: '用户拒绝，请等待其在线程中的补充说明后再继续' });
-      else this.resolvePermission(v.requestId, { behavior: 'deny', message: '用户拒绝' });
+      let applied = false; let title = '';
+      if (v.decision === 'allow') {
+        applied = this.resolvePermission(v.requestId, { behavior: 'allow' });
+        title = '✅ 已允许';
+      } else if (v.decision === 'deny-explain') {
+        applied = this.resolvePermission(v.requestId, { behavior: 'deny', message: '用户拒绝，请等待其在线程中的补充说明后再继续' });
+        title = '✏️ 已拒绝（可在线程补充说明）';
+      } else {
+        applied = this.resolvePermission(v.requestId, { behavior: 'deny', message: '用户拒绝' });
+        title = '⛔ 已拒绝';
+      }
+      if (applied) void this.feishu.updateCard(a.messageId, resolvedCard({ title, ok: v.decision === 'allow' })).catch(() => {});
     }
   }
 
@@ -367,13 +378,14 @@ export class BridgeDaemon {
     });
   }
 
-  resolvePermission(requestId: string, d: PermissionDecision): void {
+  resolvePermission(requestId: string, d: PermissionDecision): boolean {
     const pending = this.pendingPerms.get(requestId);
-    if (!pending) return; // 幂等：重复点击/超时后点击均忽略
+    if (!pending) return false; // 幂等：重复点击/超时后点击均忽略
     clearTimeout(pending.timer);
     this.pendingPerms.delete(requestId);
     this.handles.get(pending.sessionId)?.resumeTimeout();
     pending.resolve(d);
+    return true;
   }
 
   // ---- 投递 ----
