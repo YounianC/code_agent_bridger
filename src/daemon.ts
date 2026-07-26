@@ -15,6 +15,7 @@ import { startWatcher } from './watcher.js';
 import type { HookEvent, PermissionDecision, SessionRow } from './types.js';
 
 const PERMISSION_TIMEOUT_MS = 1_800_000;
+const PLACEHOLDER_TITLE = '新会话';
 
 export interface DaemonDeps {
   cfg: BridgeConfig; registry: Registry; feishu: FeishuPort; probes?: Probes;
@@ -32,6 +33,7 @@ export class BridgeDaemon {
   }>();
   private permSeq = 0;
   private registrations = new Set<Promise<void>>();
+  private regInFlight = new Map<string, Promise<void>>();
   private server?: BridgeServer;
   private watcher?: { close(): Promise<void> };
   private sweepTimer?: NodeJS.Timeout;
@@ -107,10 +109,12 @@ export class BridgeDaemon {
   // ---- 会话注册（异步，带屏障） ----
 
   private registerSession(sessionId: string, transcriptPath: string, projectDir: string, pid?: number, sendCard = true): void {
+    if (this.regInFlight.has(sessionId)) return; // 每会话注册互斥，防止并发重复发卡片
     const p = this.doRegister(sessionId, transcriptPath, projectDir, pid, sendCard)
       .catch(e => this.log(`register ${sessionId} failed: ${e}`));
+    this.regInFlight.set(sessionId, p);
     this.registrations.add(p);
-    void p.finally(() => this.registrations.delete(p));
+    void p.finally(() => { this.regInFlight.delete(sessionId); this.registrations.delete(p); });
   }
 
   private async doRegister(sessionId: string, transcriptPath: string, projectDir: string, pid?: number, sendCard = true): Promise<void> {
@@ -118,11 +122,14 @@ export class BridgeDaemon {
     let row = this.reg.upsertSession({ sessionId, projectDir, transcriptPath, tier: this.cfg.defaultTier, now });
     const patch: Partial<SessionRow> = { lastActivityAt: now };
     if (pid != null) patch.pid = pid;
-    if (!row.title) {
-      let title = '新会话';
+    const prevTitle = row.title;
+    if (!prevTitle || prevTitle === PLACEHOLDER_TITLE) {
+      // 占位标题允许重试：会话刚创建时转录里可能还没有用户消息
+      let title = PLACEHOLDER_TITLE;
       try {
         const { turns } = readIncremental(transcriptPath, 0);
-        const first = turns.find(t => t.type === 'user');
+        const first = turns.find(t =>
+          t.type === 'user' && !t.text.startsWith('Caveat:') && !t.text.startsWith('<'));
         if (first) title = first.text.slice(0, 60);
       } catch { /* 转录暂不可读 */ }
       patch.title = title;
@@ -132,6 +139,8 @@ export class BridgeDaemon {
     if (sendCard && !row.rootMessageId) {
       const { messageId } = await this.feishu.sendRootCard(this.cfg.ownerOpenId, this.buildRootCard(row));
       this.reg.updateSession(sessionId, { rootMessageId: messageId, threadId: messageId });
+    } else if (row.rootMessageId && patch.title && patch.title !== PLACEHOLDER_TITLE && patch.title !== prevTitle) {
+      this.refreshRootCard(row); // 占位标题补齐后刷新卡片
     }
   }
 
@@ -256,8 +265,8 @@ export class BridgeDaemon {
   handleTranscriptChange(p: { sessionId: string; transcriptPath: string }): void {
     const row = this.reg.getSession(p.sessionId);
     if (!row) return;
-    if (!row.rootMessageId && row.state !== 'archived') {
-      // 懒发卡片：登记过但没有卡片的会话，第一次真实活动时补发
+    if ((!row.rootMessageId || !row.title || row.title === PLACEHOLDER_TITLE) && row.state !== 'archived') {
+      // 懒发卡片 / 补占位标题：第一次真实活动时处理
       this.registerSession(p.sessionId, row.transcriptPath, row.projectDir);
     }
     const wasIdle = row.state !== 'bridge-running' && row.state !== 'archived'
