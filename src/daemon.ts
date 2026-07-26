@@ -403,19 +403,24 @@ export class BridgeDaemon {
     this.refreshRootCard(this.reg.getSession(sessionId)!);
     const root = row.rootMessageId!;
     const tier = () => this.reg.getSession(sessionId)?.tier ?? 'normal';
+    let lastStreamed = ''; // 已流式推送的最后一段正文，避免 result 重复推同样内容
 
     const handle = this.runFn(
       { sessionId, projectDir },
       prompt,
       {
         onAssistantText: t => {
-          if (tier() !== 'quiet') void this.feishu.replyMd(root, truncate(t)).catch(() => {});
+          if (tier() !== 'quiet') {
+            lastStreamed = t;
+            void this.feishu.replyMd(root, truncate(t)).catch(() => {});
+          }
         },
         onToolActivity: d => {
           if (tier() === 'verbose') void this.feishu.replyText(root, `🔧 ${d}`).catch(() => {});
         },
         onResult: r => {
           this.log(`result ${sessionId.slice(0, 8)}: ok=${r.ok} len=${r.text.length}`);
+          if (r.ok && r.text && r.text === lastStreamed) return; // 正文刚推过，不重复
           const text = r.text || (r.ok ? '完成（无文字输出）' : '执行失败且无输出，常见原因：会话无法从项目目录恢复');
           void this.feishu.replyMd(root, truncate(`${r.ok ? '✅' : '⚠️'} ${text}`)).catch(e => this.log(`replyMd failed: ${e}`));
         },

@@ -278,3 +278,13 @@ test('fork continuation rebinds thread instead of creating a new card', async ()
   expect(runs.length).toBe(1);
   expect(runs[0].sessionId).toBe('fork-1');
 });
+
+test('result identical to last streamed assistant text is pushed only once', async () => {
+  const tp = transcriptWith('x');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: 'go', messageId: 'm1', rootId: 'om_1' });
+  runs[0].ev.onAssistantText('答案正文');
+  runs[0].ev.onResult({ ok: true, text: '答案正文' }); // stream-json 的 result 就是最后一段助手文本
+  const hits = feishu.sent.filter(s => s.kind === 'replyMd' && String(s.content).includes('答案正文'));
+  expect(hits.length).toBe(1);
+});
