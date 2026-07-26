@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { BridgeConfig } from './config.js';
@@ -40,7 +41,10 @@ export class BridgeDaemon {
   private handles = new Map<string, RunHandle>();
   private pendingPerms = new Map<string, {
     resolve: (d: PermissionDecision) => void; sessionId: string; timer: NodeJS.Timeout;
+    cardMessageId?: string; // 审批卡片自身的消息 id，超时后用来刷成终态
   }>();
+  // requestId 带每次启动的随机前缀：daemon 重启后遗留卡片的点击不会命中新进程里的同序号请求
+  private bootId = randomUUID().replace(/-/g, '').slice(0, 8);
   private permSeq = 0;
   private registrations = new Set<Promise<void>>();
   private regInFlight = new Map<string, Promise<void>>();
@@ -108,7 +112,7 @@ export class BridgeDaemon {
     } catch { /* projectsDir 不存在则跳过 */ }
     for (const s of this.reg.listSessions(['bridge-running'])) {
       this.reg.updateSession(s.sessionId, { state: 'idle' });
-      if (s.rootMessageId) void this.feishu.replyText(s.rootMessageId, '⚠️ daemon 重启，上一轮已中断，可重发消息').catch(() => {});
+      if (s.rootMessageId) this.send('recover notice', this.feishu.replyText(s.rootMessageId, '⚠️ daemon 重启，上一轮已中断，可重发消息'));
       void this.tryDeliver(s.sessionId);
     }
     for (const s of this.reg.listSessions(['idle', 'local-active'])) {
@@ -163,7 +167,7 @@ export class BridgeDaemon {
           tier: origin.tier, readOffset: size, // 历史内容已在线程里，不重复推送
         });
         this.refreshRootCard(this.reg.getSession(sessionId)!);
-        void this.feishu.replyText(origin.rootMessageId!, '🔀 会话在本地分叉延续，线程已自动跟随新分支').catch(() => {});
+        this.send('fork-follow notice', this.feishu.replyText(origin.rootMessageId!, '🔀 会话在本地分叉延续，线程已自动跟随新分支'));
         return;
       }
       if (sendCard && !isBadTitle(row.title)) {
@@ -224,7 +228,7 @@ export class BridgeDaemon {
             const userTurns = turns.filter(t => t.type === 'user' && !isSyntheticText(t.text));
             const lastUser = userTurns[userTurns.length - 1];
             const parts = lastUser ? [`🧑 ${truncate(lastUser.text, 300)}`, '---', truncate(lastAssistant.text)] : [truncate(lastAssistant.text)];
-            void this.feishu.replyMd(row.rootMessageId, parts.join('\n\n')).catch(() => {});
+            this.send('stop push', this.feishu.replyMd(row.rootMessageId, parts.join('\n\n')));
           }
         } catch { /* 转录读取失败不阻塞 */ }
         this.reg.updateSession(ev.session_id, patch);
@@ -233,7 +237,7 @@ export class BridgeDaemon {
       case 'Notification': {
         if (!row?.rootMessageId || row.state === 'bridge-running') return;
         const suffix = ev.message ? `：${ev.message}` : '';
-        void this.feishu.replyText(row.rootMessageId, `⏳ 会话正在等待你的输入/授权，请回到电脑处理${suffix}`).catch(() => {});
+        this.send('notification push', this.feishu.replyText(row.rootMessageId, `⏳ 会话正在等待你的输入/授权，请回到电脑处理${suffix}`));
         return;
       }
       case 'SessionEnd': {
@@ -251,7 +255,7 @@ export class BridgeDaemon {
     if (m.openId !== this.cfg.ownerOpenId) return;
     const key = m.rootId ?? m.threadId;
     if (!key) {
-      void this.feishu.replyText(m.messageId, '请在某个会话的线程内回复（对会话根卡片点“回复”）').catch(() => {});
+      this.send('no-thread hint', this.feishu.replyText(m.messageId, '请在某个会话的线程内回复（对会话根卡片点“回复”）'));
       return;
     }
     const row = this.reg.getByThread(key) ?? (m.threadId ? this.reg.getByThread(m.threadId) : undefined);
@@ -264,22 +268,22 @@ export class BridgeDaemon {
       case 'tier': {
         this.reg.updateSession(row.sessionId, { tier: cmd.tier });
         this.refreshRootCard(this.reg.getSession(row.sessionId)!);
-        void this.feishu.replyText(root, `已切换档位：${cmd.tier}`).catch(() => {});
+        this.send('tier reply', this.feishu.replyText(root, `已切换档位：${cmd.tier}`));
         return;
       }
       case 'status': {
         const cur = this.reg.getSession(row.sessionId)!;
         const eff = cur.state === 'bridge-running' || cur.state === 'archived'
           ? cur.state : effectiveState(cur, this.now(), this.probes);
-        void this.feishu.replyText(root,
+        this.send('status reply', this.feishu.replyText(root,
           `状态：${eff}\n档位：${cur.tier}\n队列：${this.reg.queueLength(cur.sessionId)} 条\n最近活动：${new Date(cur.lastActivityAt).toLocaleString()}`,
-        ).catch(() => {});
+        ));
         return;
       }
       case 'stop': {
         const h = this.handles.get(row.sessionId);
-        if (h) { h.stop(); void this.feishu.replyText(root, '🛑 已请求终止当前轮次').catch(() => {}); }
-        else void this.feishu.replyText(root, '当前没有飞书驱动的轮次').catch(() => {});
+        if (h) { h.stop(); this.send('stop reply', this.feishu.replyText(root, '🛑 已请求终止当前轮次')); }
+        else this.send('stop reply', this.feishu.replyText(root, '当前没有飞书驱动的轮次'));
         return;
       }
       case 'now': {
@@ -287,22 +291,25 @@ export class BridgeDaemon {
         return;
       }
       case 'text': {
-        void this.feishu.addReaction(m.messageId, 'Get')
-          .catch(e => this.log(`addReaction failed for ${m.messageId}: ${e?.message ?? e}`)); // 回执：了解
+        this.send(`addReaction(${m.messageId})`, this.feishu.addReaction(m.messageId, 'Get')); // 回执：了解
         if (!cmd.text.trim()) {
           // 纯图片/空内容：post 提取不到文字时不静默丢弃
-          void this.feishu.replyText(root, '🖼️ 只收到图片或空内容——图片暂不支持，请用文字描述（可以图文一起发，我会读文字部分）').catch(() => {});
+          this.send('image-only hint', this.feishu.replyText(root, '🖼️ 只收到图片或空内容——图片暂不支持，请用文字描述（可以图文一起发，我会读文字部分）'));
           return;
         }
         this.reg.enqueue(row.sessionId, cmd.text, this.now());
         const decision = decideDelivery(this.reg.getSession(row.sessionId)!, this.now(), this.probes);
-        if (decision === 'deliver') await this.tryDeliver(row.sessionId);
-        else if (decision === 'queue-local-active') {
-          if (this.cfg.queueWhenActive) void this.feishu.replyText(root, '🖥️ 会话正在电脑上活跃，已排队（发送 /now 强制投递）').catch(() => {});
-          else await this.tryDeliver(row.sessionId, true); // 默认直投：本地活跃也立即续跑（回电脑先切换会话刷新）
+        if (decision === 'deliver' || (decision === 'queue-local-active' && !this.cfg.queueWhenActive)) {
+          // 默认直投：本地活跃也立即续跑（回电脑先切换会话刷新）
+          const started = await this.tryDeliver(row.sessionId, decision === 'queue-local-active');
+          if (!started && this.reg.queueLength(row.sessionId) > 0) {
+            // 并发已满或会话刚有活动：不能静默排队，用户会以为消息丢了
+            this.send('queue notice', this.feishu.replyText(root, '⏳ 已排队（并发已满或会话刚有活动），空闲后自动投递；/now 可强制投递'));
+          }
         }
-        else if (decision === 'queue-busy') void this.feishu.replyText(root, '⏳ 会话忙碌中，已排队').catch(() => {});
-        else void this.feishu.replyText(root, '⚪ 会话已归档，不再接收消息').catch(() => {});
+        else if (decision === 'queue-local-active') this.send('queue notice', this.feishu.replyText(root, '🖥️ 会话正在电脑上活跃，已排队（发送 /now 强制投递）'));
+        else if (decision === 'queue-busy') this.send('queue notice', this.feishu.replyText(root, '⏳ 会话忙碌中，已排队'));
+        else this.send('queue notice', this.feishu.replyText(root, '⚪ 会话已归档，不再接收消息'));
         return;
       }
     }
@@ -324,7 +331,8 @@ export class BridgeDaemon {
         behavior: 'deny',
         message: `用户已在飞书上选择：「${v.label}」。请按该选择继续执行，不要重复询问。`,
       });
-      if (applied) void this.feishu.updateCard(a.messageId, resolvedCard({ title: `✅ 已选择：${v.label}`, ok: true })).catch(() => {});
+      if (applied) this.send('choice card update', this.feishu.updateCard(a.messageId, resolvedCard({ title: `✅ 已选择：${v.label}`, ok: true })));
+      else this.expireStaleCard(v.requestId, a.messageId);
       return;
     }
     if (v.action === 'permission' && v.requestId) {
@@ -339,8 +347,16 @@ export class BridgeDaemon {
         applied = this.resolvePermission(v.requestId, { behavior: 'deny', message: '用户拒绝' });
         title = '⛔ 已拒绝';
       }
-      if (applied) void this.feishu.updateCard(a.messageId, resolvedCard({ title, ok: v.decision === 'allow' })).catch(() => {});
+      if (applied) this.send('permission card update', this.feishu.updateCard(a.messageId, resolvedCard({ title, ok: v.decision === 'allow' })));
+      else this.expireStaleCard(v.requestId, a.messageId);
     }
+  }
+
+  // 点击落空的卡片：本次生命周期内的说明已处理过（重复点击/已超时），卡片已是终态；
+  // 前缀对不上则是 daemon 重启前遗留的卡片，刷成失效终态，避免用户以为点了没反应
+  private expireStaleCard(requestId: string, messageId: string): void {
+    if (requestId.startsWith(`r${this.bootId}_`)) return;
+    this.send('stale card update', this.feishu.updateCard(messageId, resolvedCard({ title: '⚠️ 该请求已失效（daemon 已重启），请让 agent 重新发起', ok: false })));
   }
 
   handleTranscriptChange(p: { sessionId: string; transcriptPath: string }): void {
@@ -361,7 +377,7 @@ export class BridgeDaemon {
     await this.settled();
     const row = this.reg.getSession(req.sessionId);
     if (!row?.rootMessageId) return { behavior: 'deny', message: 'unknown session' };
-    const requestId = `r${++this.permSeq}`;
+    const requestId = `r${this.bootId}_${++this.permSeq}`;
     this.handles.get(req.sessionId)?.pauseTimeout();
     this.log(`permission ${req.sessionId.slice(0, 8)}: ${req.toolName} -> ${requestId}`);
 
@@ -376,11 +392,17 @@ export class BridgeDaemon {
           requestId, toolName: req.toolName, sessionId: req.sessionId,
           inputPreview: typeof req.input === 'string' ? req.input : JSON.stringify(req.input ?? {}, null, 0),
         });
-    void this.feishu.replyCard(row.rootMessageId, card).catch(e => this.log(`replyCard failed: ${e}`));
     return new Promise<PermissionDecision>(resolve => {
-      const timer = setTimeout(() => this.resolvePermission(requestId, { behavior: 'deny', message: '审批超时（30 分钟）' }), PERMISSION_TIMEOUT_MS);
+      const timer = setTimeout(() => {
+        const cardId = this.pendingPerms.get(requestId)?.cardMessageId;
+        if (this.resolvePermission(requestId, { behavior: 'deny', message: '审批超时（30 分钟）' }) && cardId) {
+          this.send('timeout card update', this.feishu.updateCard(cardId, resolvedCard({ title: '⌛ 审批超时（30 分钟），已拒绝', ok: false })));
+        }
+      }, PERMISSION_TIMEOUT_MS);
       timer.unref?.();
       this.pendingPerms.set(requestId, { resolve, sessionId: req.sessionId, timer });
+      this.send('permission card', this.feishu.replyCard(row.rootMessageId!, card)
+        .then(({ messageId }) => { const p = this.pendingPerms.get(requestId); if (p) p.cardMessageId = messageId; }));
     });
   }
 
@@ -396,14 +418,15 @@ export class BridgeDaemon {
 
   // ---- 投递 ----
 
-  async tryDeliver(sessionId: string, force = false): Promise<void> {
+  // 返回是否真正启动了一轮投递（false 表示消息仍留在队列里）
+  async tryDeliver(sessionId: string, force = false): Promise<boolean> {
     const row = this.reg.getSession(sessionId);
-    if (!row || row.state === 'archived') return;
-    if (this.handles.has(sessionId)) return;
-    if (this.handles.size >= this.cfg.maxConcurrent) return;
-    if (!force && !finalCheck(row, this.now(), this.probes)) return;
+    if (!row || row.state === 'archived') return false;
+    if (this.handles.has(sessionId)) return false;
+    if (this.handles.size >= this.cfg.maxConcurrent) return false;
+    if (!force && !finalCheck(row, this.now(), this.probes)) return false;
     const prompt = this.reg.dequeueAllMerged(sessionId);
-    if (!prompt) return;
+    if (!prompt) return false;
     this.log(`deliver ${sessionId.slice(0, 8)}: force=${force} prompt="${prompt.slice(0, 60)}"`);
 
     // 自愈：watcher/恢复路径注册的会话 projectDir 是转录存储目录，resume 需要真实项目目录
@@ -430,22 +453,22 @@ export class BridgeDaemon {
         onAssistantText: t => {
           if (tier() !== 'quiet') {
             lastStreamed = t;
-            void this.feishu.replyMd(root, truncate(t)).catch(() => {});
+            this.send('stream push', this.feishu.replyMd(root, truncate(t)));
           }
         },
         onToolActivity: d => {
-          if (tier() === 'verbose') void this.feishu.replyText(root, `🔧 ${d}`).catch(() => {});
+          if (tier() === 'verbose') this.send('tool activity push', this.feishu.replyText(root, `🔧 ${d}`));
         },
         onResult: r => {
           this.log(`result ${sessionId.slice(0, 8)}: ok=${r.ok} len=${r.text.length}`);
           if (r.ok && r.text && r.text === lastStreamed) return; // 正文刚推过，不重复
           const text = r.text || (r.ok ? '完成（无文字输出）' : '执行失败且无输出，常见原因：会话无法从项目目录恢复');
-          void this.feishu.replyMd(root, truncate(`${r.ok ? '✅' : '⚠️'} ${text}`)).catch(e => this.log(`replyMd failed: ${e}`));
+          this.send('result push', this.feishu.replyMd(root, truncate(`${r.ok ? '✅' : '⚠️'} ${text}`)));
         },
         onError: e => {
           this.log(`error ${sessionId.slice(0, 8)}: ${e.slice(0, 300)}`);
           const [summary, ...rest] = e.split('\n');
-          void this.feishu.replyCard(root, errorCard({ summary, stderrTail: rest.join('\n') })).catch(err => this.log(`replyCard failed: ${err}`));
+          this.send('error card', this.feishu.replyCard(root, errorCard({ summary, stderrTail: rest.join('\n') })));
         },
       },
       { claudeBin: this.cfg.claudeBin, bridgePort: this.cfg.port, mcpEntry: this.mcpEntry, permissionMode: this.cfg.permissionMode },
@@ -462,7 +485,17 @@ export class BridgeDaemon {
         this.refreshRootCard(this.reg.getSession(sessionId)!);
       }
       void this.tryDeliver(sessionId);
+      this.drainQueued(); // 并发释放了，补投其他会话积压的消息
     });
+    return true;
+  }
+
+  // 满载期间排队的消息不会自己醒来：每当有并发释放就按先来先服务补投
+  private drainQueued(): void {
+    for (const id of this.reg.queuedSessionIds()) {
+      if (this.handles.size >= this.cfg.maxConcurrent) return;
+      if (!this.handles.has(id)) void this.tryDeliver(id);
+    }
   }
 
   // ---- 维护 ----
@@ -478,6 +511,11 @@ export class BridgeDaemon {
 
   // ---- 内部 ----
 
+  // 尽力而为的飞书发送统一走这里：失败记日志，不静默吞掉
+  private send(label: string, p: Promise<unknown>): void {
+    void p.catch(e => this.log(`${label} failed: ${(e as Error)?.message ?? e}`));
+  }
+
   private buildRootCard(row: SessionRow): object {
     const state = row.state === 'bridge-running' || row.state === 'archived'
       ? row.state : effectiveState(row, this.now(), this.probes);
@@ -490,6 +528,6 @@ export class BridgeDaemon {
 
   private refreshRootCard(row: SessionRow): void {
     if (!row.rootMessageId) return;
-    void this.feishu.updateCard(row.rootMessageId, this.buildRootCard(row)).catch(() => {});
+    this.send('root card refresh', this.feishu.updateCard(row.rootMessageId, this.buildRootCard(row)));
   }
 }

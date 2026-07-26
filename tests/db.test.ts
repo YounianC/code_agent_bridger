@@ -33,6 +33,14 @@ test('queue merges FIFO and clears', () => {
   expect(r.dequeueAllMerged('s1')).toBeNull();
 });
 
+test('queuedSessionIds lists distinct sessions in FIFO order', () => {
+  const r = reg();
+  r.enqueue('b', 'x', 1);
+  r.enqueue('a', 'y', 2);
+  r.enqueue('b', 'z', 3);
+  expect(r.queuedSessionIds()).toEqual(['b', 'a']);
+});
+
 test('listSessions filters by state', () => {
   const r = reg();
   r.upsertSession({ sessionId: 'a', projectDir: '/p', transcriptPath: '/t', now: 1 });

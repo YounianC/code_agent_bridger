@@ -1,4 +1,4 @@
-import { beforeEach, expect, test } from 'vitest';
+import { beforeEach, expect, test, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,13 +29,8 @@ function transcriptWith(userText: string): string {
   return p;
 }
 
-beforeEach(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-d-'));
-  reg = new Registry(path.join(dir, 'db.sqlite'));
-  feishu = new FakeFeishu();
-  runs = [];
-  clock = { t: 1_000_000 };
-  daemon = new BridgeDaemon({
+function makeDaemon(overrides: { log?: (s: string) => void } = {}) {
+  return new BridgeDaemon({
     cfg: {
       appId: 'a', appSecret: 's', ownerOpenId: 'ou_me', port: 18750, maxConcurrent: 2,
       defaultTier: 'normal', projectsDir: path.join(dir, 'projects'), claudeBin: 'claude', bridgeDir: dir,
@@ -43,7 +38,17 @@ beforeEach(() => {
     registry: reg, feishu,
     probes: { isPidAlive: () => false, transcriptMtimeMs: () => clock.t - 60_000 },
     now: () => clock.t, runFn: fakeRun as any, mcpEntry: '/x/permission-mcp.js',
+    ...overrides,
   });
+}
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-d-'));
+  reg = new Registry(path.join(dir, 'db.sqlite'));
+  feishu = new FakeFeishu();
+  runs = [];
+  clock = { t: 1_000_000 };
+  daemon = makeDaemon();
 });
 
 test('SessionStart creates root card with first prompt as title', async () => {
@@ -304,6 +309,81 @@ test('empty/image-only message gets receipt and friendly reply, not silent drop'
   expect(feishu.sent.some(s => s.kind === 'replyText' && String(s.content).includes('图片'))).toBe(true);
   expect(runs.length).toBe(0);
   expect(reg.queueLength('s1')).toBe(0);
+});
+
+test('requestIds do not collide across daemon restarts', async () => {
+  const tp = transcriptWith('x');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
+  void daemon.handlePermissionRequest({ sessionId: 's1', toolName: 'Bash', input: {} });
+  await new Promise(r => setTimeout(r, 10));
+  const id1 = JSON.stringify(feishu.sent.filter(s => s.kind === 'replyCard').pop()!.content).match(/"requestId":"(\w+)"/)![1];
+
+  // 模拟 daemon 重启：同一注册表上新建实例，旧卡片仍留在飞书里
+  const daemon2 = makeDaemon();
+  void daemon2.handlePermissionRequest({ sessionId: 's1', toolName: 'Bash', input: {} });
+  await new Promise(r => setTimeout(r, 10));
+  const id2 = JSON.stringify(feishu.sent.filter(s => s.kind === 'replyCard').pop()!.content).match(/"requestId":"(\w+)"/)![1];
+  expect(id2).not.toBe(id1); // 旧卡片的点击不能命中新进程里的同名请求
+});
+
+test('feishu send failures are logged, not swallowed', async () => {
+  const logs: string[] = [];
+  feishu.replyText = async () => { throw new Error('boom-send'); };
+  daemon = makeDaemon({ log: s => logs.push(s) });
+  const tp = transcriptWith('x');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
+  await new Promise(r => setTimeout(r, 10));
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '/status', messageId: 'm1', rootId: 'om_1' });
+  await new Promise(r => setTimeout(r, 10));
+  expect(logs.some(l => l.includes('boom-send'))).toBe(true);
+});
+
+test('message queued at max concurrency gets feedback and delivers when a slot frees', async () => {
+  const mk = (id: string) => {
+    const p = path.join(dir, 'proj', `${id}.jsonl`);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify({ type: 'user', message: { role: 'user', content: `任务${id}` } }) + '\n');
+    return p;
+  };
+  for (const id of ['c1', 'c2', 'c3']) {
+    daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: id, transcript_path: mk(id), ppid: 42 });
+  }
+  await new Promise(r => setTimeout(r, 20));
+  for (const id of ['c1', 'c2', 'c3']) {
+    await daemon.handleIncomingMessage({ openId: 'ou_me', text: `跑${id}`, messageId: `m_${id}`, rootId: reg.getSession(id)!.rootMessageId! });
+  }
+  expect(runs.length).toBe(2); // maxConcurrent=2，第三条只能排队
+  const root3 = reg.getSession('c3')!.rootMessageId!;
+  expect(feishu.sent.some(s => s.kind === 'replyText' && s.target === root3 && String(s.content).includes('排队'))).toBe(true); // 不能静默
+  runs[0].handle.finish();
+  await runs[0].handle.done;
+  await new Promise(r => setTimeout(r, 10));
+  expect(runs.some(r2 => r2.sessionId === 'c3')).toBe(true); // 并发释放后自动补投
+});
+
+test('permission timeout flips card to terminal state', async () => {
+  vi.useFakeTimers();
+  try {
+    const tp = transcriptWith('x');
+    daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
+    await vi.advanceTimersByTimeAsync(10);
+    const pending = daemon.handlePermissionRequest({ sessionId: 's1', toolName: 'Bash', input: { command: 'x' } });
+    await vi.advanceTimersByTimeAsync(10);
+    const cardEntry = feishu.sent.filter(s => s.kind === 'replyCard').pop()!;
+    await vi.advanceTimersByTimeAsync(1_800_000);
+    expect((await pending).behavior).toBe('deny');
+    const upd = feishu.sent.filter(s => s.kind === 'update' && s.target === cardEntry.id);
+    expect(upd.length).toBe(1); // 超时后卡片收起按钮，不再是可点状态
+    expect(JSON.stringify(upd[0].content)).toContain('超时');
+  } finally { vi.useRealTimers(); }
+});
+
+test('stale card from a previous daemon life flips to expired on click', async () => {
+  // 'stale0000' 长度与 bootId（8 位）不同，保证不会撞上本次前缀
+  await daemon.handleCardAction({ openId: 'ou_me', messageId: 'om_old', value: { action: 'permission', requestId: 'rstale0000_1', decision: 'allow' } });
+  const upd = feishu.sent.filter(s => s.kind === 'update' && s.target === 'om_old');
+  expect(upd.length).toBe(1); // 点了没反应会让用户反复点：应刷成"已失效"终态
+  expect(JSON.stringify(upd[0].content)).toContain('失效');
 });
 
 test('card action updates card in place; second tap is a no-op', async () => {

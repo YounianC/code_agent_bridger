@@ -1,7 +1,7 @@
 import type { CardAction, FeishuPort, IncomingMessage } from '../../src/feishu/port.js';
 
 export class FakeFeishu implements FeishuPort {
-  sent: Array<{ kind: 'root' | 'update' | 'replyText' | 'replyMd' | 'replyCard'; target: string; content: object | string }> = [];
+  sent: Array<{ kind: 'root' | 'update' | 'replyText' | 'replyMd' | 'replyCard'; target: string; content: object | string; id?: string }> = [];
   private msgHandlers: Array<(m: IncomingMessage) => void> = [];
   private actionHandlers: Array<(a: CardAction) => void> = [];
   reactions: Array<{ messageId: string; emoji: string }> = [];
@@ -9,23 +9,27 @@ export class FakeFeishu implements FeishuPort {
 
   async start() {}
   async sendRootCard(openId: string, card: object) {
-    this.sent.push({ kind: 'root', target: openId, content: card });
-    return { messageId: `om_${++this.seq}` };
+    const id = `om_${++this.seq}`;
+    this.sent.push({ kind: 'root', target: openId, content: card, id });
+    return { messageId: id };
   }
   async updateCard(messageId: string, card: object) {
     this.sent.push({ kind: 'update', target: messageId, content: card });
   }
   async replyText(root: string, text: string) {
-    this.sent.push({ kind: 'replyText', target: root, content: text });
-    return { messageId: `om_${++this.seq}` };
+    const id = `om_${++this.seq}`;
+    this.sent.push({ kind: 'replyText', target: root, content: text, id });
+    return { messageId: id };
   }
   async replyMd(root: string, md: string) {
-    this.sent.push({ kind: 'replyMd', target: root, content: md });
-    return { messageId: `om_${++this.seq}` };
+    const id = `om_${++this.seq}`;
+    this.sent.push({ kind: 'replyMd', target: root, content: md, id });
+    return { messageId: id };
   }
   async replyCard(root: string, card: object) {
-    this.sent.push({ kind: 'replyCard', target: root, content: card });
-    return { messageId: `om_${++this.seq}` };
+    const id = `om_${++this.seq}`;
+    this.sent.push({ kind: 'replyCard', target: root, content: card, id });
+    return { messageId: id };
   }
   async addReaction(messageId: string, emoji: string) {
     this.reactions.push({ messageId, emoji });

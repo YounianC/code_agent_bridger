@@ -79,6 +79,12 @@ export class Registry {
     this.db.prepare('UPDATE queue SET session_id = ? WHERE session_id = ?').run(toSessionId, fromSessionId);
   }
 
+  // 有积压消息的会话，按最早入队顺序（补投时先到先服务）
+  queuedSessionIds(): string[] {
+    const rows = this.db.prepare('SELECT session_id FROM queue GROUP BY session_id ORDER BY MIN(id)').all() as any[];
+    return rows.map(r => r.session_id);
+  }
+
   queueLength(id: string): number {
     return (this.db.prepare('SELECT COUNT(*) c FROM queue WHERE session_id = ?').get(id) as any).c;
   }
