@@ -17,6 +17,7 @@ export interface FeishuPort {
   sendRootCard(openId: string, card: object): Promise<{ messageId: string }>;
   updateCard(messageId: string, card: object): Promise<void>;
   replyText(rootMessageId: string, text: string): Promise<{ messageId: string }>;
+  replyMd(rootMessageId: string, md: string): Promise<{ messageId: string }>;
   replyCard(rootMessageId: string, card: object): Promise<{ messageId: string }>;
   onMessage(h: (m: IncomingMessage) => void): void;
   onCardAction(h: (a: CardAction) => void): void;

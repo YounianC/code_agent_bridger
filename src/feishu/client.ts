@@ -74,6 +74,11 @@ export class FeishuClient implements FeishuPort {
     return { messageId: res.data.message_id as string };
   }
 
+  async replyMd(root: string, md: string) {
+    // 用卡片 markdown 元素渲染（text 消息不解析 Markdown）
+    return this.replyCard(root, { elements: [{ tag: 'markdown', content: md }] });
+  }
+
   async replyCard(root: string, card: object) {
     const res: any = await withRetry(() => this.client.im.message.reply({
       path: { message_id: root },

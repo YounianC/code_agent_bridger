@@ -1,7 +1,7 @@
 import type { CardAction, FeishuPort, IncomingMessage } from '../../src/feishu/port.js';
 
 export class FakeFeishu implements FeishuPort {
-  sent: Array<{ kind: 'root' | 'update' | 'replyText' | 'replyCard'; target: string; content: object | string }> = [];
+  sent: Array<{ kind: 'root' | 'update' | 'replyText' | 'replyMd' | 'replyCard'; target: string; content: object | string }> = [];
   private msgHandlers: Array<(m: IncomingMessage) => void> = [];
   private actionHandlers: Array<(a: CardAction) => void> = [];
   private seq = 0;
@@ -16,6 +16,10 @@ export class FakeFeishu implements FeishuPort {
   }
   async replyText(root: string, text: string) {
     this.sent.push({ kind: 'replyText', target: root, content: text });
+    return { messageId: `om_${++this.seq}` };
+  }
+  async replyMd(root: string, md: string) {
+    this.sent.push({ kind: 'replyMd', target: root, content: md });
     return { messageId: `om_${++this.seq}` };
   }
   async replyCard(root: string, card: object) {

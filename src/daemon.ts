@@ -181,7 +181,7 @@ export class BridgeDaemon {
           patch.readOffset = newOffset;
           const lastAssistant = [...turns].reverse().find(t => t.type === 'assistant');
           if (lastAssistant && row.tier !== 'quiet' && row.rootMessageId && row.state !== 'bridge-running') {
-            void this.feishu.replyText(row.rootMessageId, truncate(lastAssistant.text)).catch(() => {});
+            void this.feishu.replyMd(row.rootMessageId, truncate(lastAssistant.text)).catch(() => {});
           }
         } catch { /* 转录读取失败不阻塞 */ }
         this.reg.updateSession(ev.session_id, patch);
@@ -333,13 +333,13 @@ export class BridgeDaemon {
       prompt,
       {
         onAssistantText: t => {
-          if (tier() !== 'quiet') void this.feishu.replyText(root, truncate(t)).catch(() => {});
+          if (tier() !== 'quiet') void this.feishu.replyMd(root, truncate(t)).catch(() => {});
         },
         onToolActivity: d => {
           if (tier() === 'verbose') void this.feishu.replyText(root, `🔧 ${d}`).catch(() => {});
         },
         onResult: r => {
-          void this.feishu.replyText(root, truncate(`${r.ok ? '✅' : '⚠️'} ${r.text}`)).catch(() => {});
+          void this.feishu.replyMd(root, truncate(`${r.ok ? '✅' : '⚠️'} ${r.text}`)).catch(() => {});
         },
         onError: e => {
           const [summary, ...rest] = e.split('\n');

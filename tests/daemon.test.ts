@@ -65,7 +65,7 @@ test('owner message on idle session delivers via runner and replies result', asy
   runs[0].handle.finish();
   await runs[0].handle.done;
   await new Promise(r => setTimeout(r, 10));
-  expect(feishu.sent.some(s => s.kind === 'replyText' && String(s.content).includes('完成了'))).toBe(true);
+  expect(feishu.sent.some(s => s.kind === 'replyMd' && String(s.content).includes('完成了'))).toBe(true);
   expect(reg.getSession('s1')?.state).toBe('idle');
 });
 
