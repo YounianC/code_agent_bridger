@@ -181,7 +181,11 @@ export class BridgeDaemon {
           patch.readOffset = newOffset;
           const lastAssistant = [...turns].reverse().find(t => t.type === 'assistant');
           if (lastAssistant && row.tier !== 'quiet' && row.rootMessageId && row.state !== 'bridge-running') {
-            void this.feishu.replyMd(row.rootMessageId, truncate(lastAssistant.text)).catch(() => {});
+            // 把本轮的用户提问一并带上，线程里才有完整上下文
+            const userTurns = turns.filter(t => t.type === 'user' && !isSyntheticText(t.text));
+            const lastUser = userTurns[userTurns.length - 1];
+            const parts = lastUser ? [`🧑 ${truncate(lastUser.text, 300)}`, '---', truncate(lastAssistant.text)] : [truncate(lastAssistant.text)];
+            void this.feishu.replyMd(row.rootMessageId, parts.join('\n\n')).catch(() => {});
           }
         } catch { /* 转录读取失败不阻塞 */ }
         this.reg.updateSession(ev.session_id, patch);

@@ -176,3 +176,15 @@ test('bad stored titles (command-message/Caveat) are re-extracted on activity', 
   await new Promise(r => setTimeout(r, 10));
   expect(reg.getSession('bad-1')?.title).toBe('真实标题');
 });
+
+test('Stop pushes user prompt together with assistant reply', async () => {
+  const tp = transcriptWith('修复登录 bug');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
+  await new Promise(r => setTimeout(r, 10));
+  fs.appendFileSync(tp, JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: '我修好了，改了 auth.ts' }] } }) + '\n');
+  daemon.handleHookEvent({ hook_event_name: 'Stop', session_id: 's1', ppid: 42 });
+  await new Promise(r => setTimeout(r, 10));
+  const md = feishu.sent.filter(s => s.kind === 'replyMd').pop();
+  expect(String(md?.content)).toContain('修复登录 bug');   // 用户的提问
+  expect(String(md?.content)).toContain('我修好了');        // agent 的回复
+});
