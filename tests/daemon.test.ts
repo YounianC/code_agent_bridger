@@ -293,14 +293,14 @@ test('incoming text gets a reaction receipt', async () => {
   const tp = transcriptWith('x');
   daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
   await daemon.handleIncomingMessage({ openId: 'ou_me', text: '干活', messageId: 'om_msg1', rootId: 'om_1' });
-  expect(feishu.reactions).toEqual([{ messageId: 'om_msg1', emoji: 'THUMBSUP' }]);
+  expect(feishu.reactions).toEqual([{ messageId: 'om_msg1', emoji: 'Get' }]);
 });
 
 test('empty/image-only message gets receipt and friendly reply, not silent drop', async () => {
   const tp = transcriptWith('x');
   daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
   await daemon.handleIncomingMessage({ openId: 'ou_me', text: '', messageId: 'om_img', rootId: 'om_1' });
-  expect(feishu.reactions).toEqual([{ messageId: 'om_img', emoji: 'THUMBSUP' }]);
+  expect(feishu.reactions).toEqual([{ messageId: 'om_img', emoji: 'Get' }]);
   expect(feishu.sent.some(s => s.kind === 'replyText' && String(s.content).includes('图片'))).toBe(true);
   expect(runs.length).toBe(0);
   expect(reg.queueLength('s1')).toBe(0);

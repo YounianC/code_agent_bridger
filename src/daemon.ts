@@ -287,8 +287,8 @@ export class BridgeDaemon {
         return;
       }
       case 'text': {
-        void this.feishu.addReaction(m.messageId, 'THUMBSUP')
-          .catch(e => this.log(`addReaction failed for ${m.messageId}: ${e?.message ?? e}`)); // 回执：已收到
+        void this.feishu.addReaction(m.messageId, 'Get')
+          .catch(e => this.log(`addReaction failed for ${m.messageId}: ${e?.message ?? e}`)); // 回执：了解
         if (!cmd.text.trim()) {
           // 纯图片/空内容：post 提取不到文字时不静默丢弃
           void this.feishu.replyText(root, '🖼️ 只收到图片或空内容——图片暂不支持，请用文字描述（可以图文一起发，我会读文字部分）').catch(() => {});
