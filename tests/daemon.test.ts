@@ -144,7 +144,7 @@ test('concurrent registration triggers send exactly one root card', async () => 
   expect(feishu.sent.filter(s => s.kind === 'root').length).toBe(1);
 });
 
-test('placeholder title is retried and card refreshed when first prompt appears', async () => {
+test('blank session gets no card; card sent with real title when first prompt appears', async () => {
   const projects = path.join(dir, 'projects', '-Users-me-app');
   fs.mkdirSync(projects, { recursive: true });
   const tp = path.join(projects, 'late-1.jsonl');
@@ -152,12 +152,14 @@ test('placeholder title is retried and card refreshed when first prompt appears'
   daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 'late-1', transcript_path: tp, ppid: 42 });
   await new Promise(r => setTimeout(r, 10));
   expect(reg.getSession('late-1')?.title).toBe('新会话');
+  expect(feishu.sent.filter(s => s.kind === 'root').length).toBe(0); // 空白会话不发卡片
   fs.appendFileSync(tp, JSON.stringify({ type: 'user', message: { role: 'user', content: '真正的首条消息' } }) + '\n');
   daemon.handleTranscriptChange({ sessionId: 'late-1', transcriptPath: tp });
   await new Promise(r => setTimeout(r, 10));
   expect(reg.getSession('late-1')?.title).toBe('真正的首条消息');
-  const updates = feishu.sent.filter(s => s.kind === 'update');
-  expect(JSON.stringify(updates[updates.length - 1]?.content)).toContain('真正的首条消息');
+  const roots = feishu.sent.filter(s => s.kind === 'root');
+  expect(roots.length).toBe(1);
+  expect(JSON.stringify(roots[0].content)).toContain('真正的首条消息');
 });
 
 test('bad stored titles (command-message/Caveat) are re-extracted on activity', async () => {

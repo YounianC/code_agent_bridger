@@ -145,7 +145,8 @@ export class BridgeDaemon {
     }
     this.reg.updateSession(sessionId, patch);
     row = this.reg.getSession(sessionId)!;
-    if (sendCard && !row.rootMessageId) {
+    if (sendCard && !row.rootMessageId && !isBadTitle(row.title)) {
+      // 只给有真实用户消息的会话发卡片——空白会话（切换/新建 tab 产生）不打扰
       const { messageId } = await this.feishu.sendRootCard(this.cfg.ownerOpenId, this.buildRootCard(row));
       this.reg.updateSession(sessionId, { rootMessageId: messageId, threadId: messageId });
     } else if (row.rootMessageId && patch.title && patch.title !== PLACEHOLDER_TITLE && patch.title !== prevTitle) {
