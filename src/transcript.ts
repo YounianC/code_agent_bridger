@@ -16,6 +16,7 @@ export function parseLines(text: string): { turns: TranscriptTurn[]; badLines: n
     if (!line.trim()) continue;
     let j: any;
     try { j = JSON.parse(line); } catch { badLines++; continue; }
+    if (j.isMeta) continue; // 注入的合成消息不算对话轮次
     if ((j.type === 'user' || j.type === 'assistant') && j.message) {
       const t = textOf(j.message.content);
       if (t) turns.push({ type: j.type, text: t });

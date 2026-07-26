@@ -17,9 +17,14 @@ import type { HookEvent, PermissionDecision, SessionRow } from './types.js';
 const PERMISSION_TIMEOUT_MS = 1_800_000;
 const PLACEHOLDER_TITLE = '新会话';
 
-// 占位或从命令/系统消息误抓的标题，允许后续活动时重新提取
+// 合成消息（命令注入/skill 注入/系统提示）不适合做标题
+function isSyntheticText(t: string): boolean {
+  return t.startsWith('<') || t.startsWith('Caveat:') || t.startsWith('Base directory for this skill');
+}
+
+// 占位或从合成消息误抓的标题，允许后续活动时重新提取
 function isBadTitle(t: string | null): boolean {
-  return !t || t === PLACEHOLDER_TITLE || t.startsWith('<') || t.startsWith('Caveat:');
+  return !t || t === PLACEHOLDER_TITLE || isSyntheticText(t);
 }
 
 export interface DaemonDeps {
@@ -133,8 +138,7 @@ export class BridgeDaemon {
       let title = PLACEHOLDER_TITLE;
       try {
         const { turns } = readIncremental(transcriptPath, 0);
-        const first = turns.find(t =>
-          t.type === 'user' && !t.text.startsWith('Caveat:') && !t.text.startsWith('<'));
+        const first = turns.find(t => t.type === 'user' && !isSyntheticText(t.text));
         if (first) title = first.text.slice(0, 60);
       } catch { /* 转录暂不可读 */ }
       patch.title = title;
