@@ -199,7 +199,9 @@ test('delivery self-heals store-dir projectDir using transcript cwd', async () =
   daemon.handleTranscriptChange({ sessionId: 'cwd-1', transcriptPath: tp }); // 触发懒发卡片
   await new Promise(r => setTimeout(r, 10));
   const root = reg.getSession('cwd-1')!.rootMessageId!;
-  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '继续', messageId: 'm1', rootId: root });
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '继续', messageId: 'm1', rootId: root }); // 无 pid 的会话 60s 内有写入 → 排队
+  expect(runs.length).toBe(0);
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '/now', messageId: 'm2', rootId: root }); // 强制投递（复现真实场景）
   expect(runs.length).toBe(1);
   expect(runs[0].sessionId).toBe('cwd-1');
   expect(reg.getSession('cwd-1')?.projectDir).toBe('/real/app');
