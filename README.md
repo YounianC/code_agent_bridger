@@ -77,5 +77,5 @@ launchctl load ~/Library/LaunchAgents/com.younian.bridge.plist
 
 - **正开着的交互会话无法注入消息**（无官方 API）：此时飞书消息会排队，等会话闲置后自动投递。
 - **回电脑先切一下会话**：飞书驱动的轮次写入同一转录文件，桌面 App 切换会话时会重新加载看到完整历史；不切换直接说话可能基于旧历史分叉（人工约定，见 spec §2）。
-- **桌面 App 的 hooks 不触发**（macOS 已实测确认，2026-07；Windows 有已知 bug）：不影响核心功能——转录文件监听兜底发现会话与活动、并从转录 cwd 字段还原项目目录；缺失的是"等待授权提醒"这类 hook 专属事件。终端会话的 hooks 正常。
+- **hooks 在会话进程启动时加载**：`bridge install-hooks` 之后**新开**的会话（终端和桌面 App 都）正常触发 hooks；安装前已开着的会话不会触发，由转录文件监听兜底（发现会话、推送活动、从转录 cwd 字段还原项目目录），缺失的只是"等待授权提醒"这类 hook 专属事件。（2026-07 实测：macOS 桌面 App 的 hooks 正常触发，早前"不触发"的结论是安装时序造成的误判；Windows 桌面 App 仍有已知 bug #22138。）
 - 其余待验证项见 spec §10 与 `docs/manual-acceptance.md`。
