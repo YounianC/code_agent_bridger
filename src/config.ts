@@ -7,6 +7,7 @@ export interface BridgeConfig {
   appId: string; appSecret: string; ownerOpenId: string;
   port: number; maxConcurrent: number; defaultTier: Tier;
   projectsDir: string; claudeBin: string; bridgeDir: string;
+  queueWhenActive: boolean; // true 时本地活跃会话的飞书消息先排队；默认 false 直接投递
 }
 
 export function defaultsFor(bridgeDir: string) {
@@ -14,6 +15,7 @@ export function defaultsFor(bridgeDir: string) {
     port: 8747, maxConcurrent: 2, defaultTier: 'normal' as Tier,
     projectsDir: path.join(os.homedir(), '.claude', 'projects'),
     claudeBin: 'claude', bridgeDir,
+    queueWhenActive: false,
   };
 }
 

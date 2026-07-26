@@ -25,15 +25,34 @@ export function parseLines(text: string): { turns: TranscriptTurn[]; badLines: n
   return { turns, badLines };
 }
 
+function headLines(filePath: string): string[] {
+  const size = fs.statSync(filePath).size;
+  const fd = fs.openSync(filePath, 'r');
+  const buf = Buffer.alloc(Math.min(size, 65536));
+  fs.readSync(fd, buf, 0, buf.length, 0);
+  fs.closeSync(fd);
+  return buf.toString('utf8').split('\n');
+}
+
+// Claude 自动生成的会话摘要（summary 行），比首条提问更适合做标题
+export function extractSummary(filePath: string): string | null {
+  try {
+    let last: string | null = null;
+    for (const line of headLines(filePath)) {
+      if (!line.trim()) continue;
+      try {
+        const j = JSON.parse(line);
+        if (j.type === 'summary' && typeof j.summary === 'string' && j.summary) last = j.summary;
+      } catch { /* 半行或坏行 */ }
+    }
+    return last;
+  } catch { return null; }
+}
+
 // 转录每行都带真实 cwd 字段；watcher 注册的会话拿不到 hook 的 cwd，从这里补
 export function extractCwd(filePath: string): string | null {
   try {
-    const size = fs.statSync(filePath).size;
-    const fd = fs.openSync(filePath, 'r');
-    const buf = Buffer.alloc(Math.min(size, 65536));
-    fs.readSync(fd, buf, 0, buf.length, 0);
-    fs.closeSync(fd);
-    for (const line of buf.toString('utf8').split('\n')) {
+    for (const line of headLines(filePath)) {
       if (!line.trim()) continue;
       try {
         const j = JSON.parse(line);

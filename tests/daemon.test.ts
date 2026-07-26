@@ -148,7 +148,7 @@ test('blank session gets no card; card sent with real title when first prompt ap
   const projects = path.join(dir, 'projects', '-Users-me-app');
   fs.mkdirSync(projects, { recursive: true });
   const tp = path.join(projects, 'late-1.jsonl');
-  fs.writeFileSync(tp, JSON.stringify({ type: 'summary', summary: 'x' }) + '\n'); // 还没有用户消息
+  fs.writeFileSync(tp, JSON.stringify({ type: 'file-history-snapshot' }) + '\n'); // 还没有用户消息
   daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 'late-1', transcript_path: tp, ppid: 42 });
   await new Promise(r => setTimeout(r, 10));
   expect(reg.getSession('late-1')?.title).toBe('新会话');
@@ -199,10 +199,30 @@ test('delivery self-heals store-dir projectDir using transcript cwd', async () =
   daemon.handleTranscriptChange({ sessionId: 'cwd-1', transcriptPath: tp }); // 触发懒发卡片
   await new Promise(r => setTimeout(r, 10));
   const root = reg.getSession('cwd-1')!.rootMessageId!;
-  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '继续', messageId: 'm1', rootId: root }); // 无 pid 的会话 60s 内有写入 → 排队
-  expect(runs.length).toBe(0);
-  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '/now', messageId: 'm2', rootId: root }); // 强制投递（复现真实场景）
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '继续', messageId: 'm1', rootId: root }); // 默认直投：本地活跃也立即投递
   expect(runs.length).toBe(1);
   expect(runs[0].sessionId).toBe('cwd-1');
   expect(reg.getSession('cwd-1')?.projectDir).toBe('/real/app');
+});
+
+test('local-active session delivers immediately by default (queueWhenActive off)', async () => {
+  const tp = transcriptWith('x');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
+  await new Promise(r => setTimeout(r, 10));
+  reg.updateSession('s1', { pid: null }); // 无 pid + 60s 内有写入 => 本地活跃
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '直接跑', messageId: 'm1', rootId: 'om_1' });
+  expect(runs.length).toBe(1);
+  expect(runs[0].prompt).toBe('直接跑');
+});
+
+test('summary line preferred as session title', async () => {
+  const projects = path.join(dir, 'projects', '-Users-me-app');
+  fs.mkdirSync(projects, { recursive: true });
+  const tp = path.join(projects, 'sum-1.jsonl');
+  fs.writeFileSync(tp,
+    JSON.stringify({ type: 'summary', summary: '飞书智能体集成与多会话' }) + '\n'
+    + JSON.stringify({ type: 'user', message: { role: 'user', content: '第一条很长的原始提问文本' } }) + '\n');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 'sum-1', transcript_path: tp, ppid: 42 });
+  await new Promise(r => setTimeout(r, 10));
+  expect(reg.getSession('sum-1')?.title).toBe('飞书智能体集成与多会话');
 });

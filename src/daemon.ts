@@ -9,7 +9,7 @@ import { BridgeServer } from './hooks/endpoint.js';
 import {
   ARCHIVE_AFTER_MS, decideDelivery, effectiveState, finalCheck, livePidProbe, type Probes,
 } from './state.js';
-import { extractCwd, readIncremental } from './transcript.js';
+import { extractCwd, extractSummary, readIncremental } from './transcript.js';
 import { runResume, type RunHandle } from './runner.js';
 import { startWatcher } from './watcher.js';
 import type { HookEvent, PermissionDecision, SessionRow } from './types.js';
@@ -134,13 +134,17 @@ export class BridgeDaemon {
     if (pid != null) patch.pid = pid;
     const prevTitle = row.title;
     if (isBadTitle(prevTitle)) {
-      // 占位标题允许重试：会话刚创建时转录里可能还没有用户消息
+      // 占位标题允许重试；优先用 Claude 自动生成的会话摘要（与桌面 App 标题一致），退化到首条提问
       let title = PLACEHOLDER_TITLE;
-      try {
-        const { turns } = readIncremental(transcriptPath, 0);
-        const first = turns.find(t => t.type === 'user' && !isSyntheticText(t.text));
-        if (first) title = first.text.slice(0, 60);
-      } catch { /* 转录暂不可读 */ }
+      const summary = extractSummary(transcriptPath);
+      if (summary) title = summary.slice(0, 60);
+      else {
+        try {
+          const { turns } = readIncremental(transcriptPath, 0);
+          const first = turns.find(t => t.type === 'user' && !isSyntheticText(t.text));
+          if (first) title = first.text.slice(0, 60);
+        } catch { /* 转录暂不可读 */ }
+      }
       patch.title = title;
     }
     this.reg.updateSession(sessionId, patch);
@@ -251,7 +255,10 @@ export class BridgeDaemon {
         this.reg.enqueue(row.sessionId, cmd.text, this.now());
         const decision = decideDelivery(this.reg.getSession(row.sessionId)!, this.now(), this.probes);
         if (decision === 'deliver') await this.tryDeliver(row.sessionId);
-        else if (decision === 'queue-local-active') void this.feishu.replyText(root, '🖥️ 会话正在电脑上活跃，已排队（发送 /now 强制投递）').catch(() => {});
+        else if (decision === 'queue-local-active') {
+          if (this.cfg.queueWhenActive) void this.feishu.replyText(root, '🖥️ 会话正在电脑上活跃，已排队（发送 /now 强制投递）').catch(() => {});
+          else await this.tryDeliver(row.sessionId, true); // 默认直投：本地活跃也立即续跑（回电脑先切换会话刷新）
+        }
         else if (decision === 'queue-busy') void this.feishu.replyText(root, '⏳ 会话忙碌中，已排队').catch(() => {});
         else void this.feishu.replyText(root, '⚪ 会话已归档，不再接收消息').catch(() => {});
         return;
@@ -326,12 +333,14 @@ export class BridgeDaemon {
     if (!force && !finalCheck(row, this.now(), this.probes)) return;
     const prompt = this.reg.dequeueAllMerged(sessionId);
     if (!prompt) return;
+    this.log(`deliver ${sessionId.slice(0, 8)}: force=${force} prompt="${prompt.slice(0, 60)}"`);
 
     // 自愈：watcher/恢复路径注册的会话 projectDir 是转录存储目录，resume 需要真实项目目录
     let projectDir = row.projectDir;
     if (projectDir === path.dirname(row.transcriptPath)) {
       const real = extractCwd(row.transcriptPath);
       if (real && real !== projectDir) {
+        this.log(`deliver ${sessionId.slice(0, 8)}: projectDir 自愈 -> ${real}`);
         this.reg.updateSession(sessionId, { projectDir: real });
         projectDir = real;
       }
@@ -353,12 +362,14 @@ export class BridgeDaemon {
           if (tier() === 'verbose') void this.feishu.replyText(root, `🔧 ${d}`).catch(() => {});
         },
         onResult: r => {
+          this.log(`result ${sessionId.slice(0, 8)}: ok=${r.ok} len=${r.text.length}`);
           const text = r.text || (r.ok ? '完成（无文字输出）' : '执行失败且无输出，常见原因：会话无法从项目目录恢复');
-          void this.feishu.replyMd(root, truncate(`${r.ok ? '✅' : '⚠️'} ${text}`)).catch(() => {});
+          void this.feishu.replyMd(root, truncate(`${r.ok ? '✅' : '⚠️'} ${text}`)).catch(e => this.log(`replyMd failed: ${e}`));
         },
         onError: e => {
+          this.log(`error ${sessionId.slice(0, 8)}: ${e.slice(0, 300)}`);
           const [summary, ...rest] = e.split('\n');
-          void this.feishu.replyCard(root, errorCard({ summary, stderrTail: rest.join('\n') })).catch(() => {});
+          void this.feishu.replyCard(root, errorCard({ summary, stderrTail: rest.join('\n') })).catch(err => this.log(`replyCard failed: ${err}`));
         },
       },
       { claudeBin: this.cfg.claudeBin, bridgePort: this.cfg.port, mcpEntry: this.mcpEntry },

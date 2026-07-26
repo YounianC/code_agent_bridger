@@ -42,3 +42,12 @@ test('timeout kills process and reports error', async () => {
   await runResume({ sessionId: 's1', projectDir: process.cwd() }, 'x', ev, opts({ FAKE_MODE: 'hang' }, 300)).done;
   expect(out.errors.join()).toContain('超时');
 }, 10_000);
+
+test('spawn failure (missing binary) reports error and resolves done', async () => {
+  const { out, ev } = collect();
+  const h = runResume({ sessionId: 's1', projectDir: process.cwd() }, 'x', ev, {
+    claudeBin: '/nonexistent/claude-bin', bridgePort: 8747, mcpEntry: '/x/mcp.js',
+  });
+  await h.done; // 不应永远挂起
+  expect(out.errors.join()).toContain('无法启动');
+}, 5000);

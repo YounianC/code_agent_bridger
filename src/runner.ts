@@ -85,14 +85,26 @@ export function runResume(
   });
   child.stderr!.on('data', (c: Buffer) => { stderr += c.toString('utf8'); });
 
-  const done = new Promise<void>(resolve => {
-    child.on('close', (code: number | null) => {
-      if (timer) clearTimeout(timer);
-      try { fs.unlinkSync(mcpConfigPath); } catch {}
-      if (timedOut) ev.onError(`轮次超时（${Math.round(timeoutMs / 60000)} 分钟），已终止`);
-      else if (code !== 0 && !gotResult) ev.onError(`claude 退出码 ${code}\n${stderr.slice(-800)}`);
-      resolve();
-    });
+  let resolveDone!: () => void;
+  const done = new Promise<void>(r => { resolveDone = r; });
+  let settled = false;
+  const cleanup = () => {
+    if (timer) clearTimeout(timer);
+    try { fs.unlinkSync(mcpConfigPath); } catch {}
+  };
+  // spawn 失败（如二进制不存在）只有 error 事件、没有 close，必须单独处理
+  child.on('error', (e: Error) => {
+    if (settled) return; settled = true;
+    cleanup();
+    ev.onError(`无法启动 claude 进程: ${e.message}`);
+    resolveDone();
+  });
+  child.on('close', (code: number | null) => {
+    if (settled) return; settled = true;
+    cleanup();
+    if (timedOut) ev.onError(`轮次超时（${Math.round(timeoutMs / 60000)} 分钟），已终止`);
+    else if (code !== 0 && !gotResult) ev.onError(`claude 退出码 ${code}\n${stderr.slice(-800)}`);
+    resolveDone();
   });
 
   return {
