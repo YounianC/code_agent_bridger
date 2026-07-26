@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { BridgeConfig } from './config.js';
 import { Registry } from './db.js';
 import type { CardAction, FeishuPort, IncomingMessage } from './feishu/port.js';
-import { decisionCard, errorCard, rootCard, truncate } from './feishu/cards.js';
+import { choiceCard, decisionCard, errorCard, rootCard, truncate } from './feishu/cards.js';
 import { parseIncoming } from './feishu/commands.js';
 import { BridgeServer } from './hooks/endpoint.js';
 import {
@@ -276,6 +276,14 @@ export class BridgeDaemon {
       if (row) this.refreshRootCard(row);
       return;
     }
+    if (v.action === 'choice' && v.requestId && v.label) {
+      // 点选选项：以带消息的 deny 把选择传回 agent（headless 下无法真正填充交互式问答）
+      this.resolvePermission(v.requestId, {
+        behavior: 'deny',
+        message: `用户已在飞书上选择：「${v.label}」。请按该选择继续执行，不要重复询问。`,
+      });
+      return;
+    }
     if (v.action === 'permission' && v.requestId) {
       if (v.decision === 'allow') this.resolvePermission(v.requestId, { behavior: 'allow' });
       else if (v.decision === 'deny-explain') this.resolvePermission(v.requestId, { behavior: 'deny', message: '用户拒绝，请等待其在线程中的补充说明后再继续' });
@@ -302,11 +310,21 @@ export class BridgeDaemon {
     const row = this.reg.getSession(req.sessionId);
     if (!row?.rootMessageId) return { behavior: 'deny', message: 'unknown session' };
     const requestId = `r${++this.permSeq}`;
-    const inputPreview = typeof req.input === 'string' ? req.input : JSON.stringify(req.input ?? {}, null, 0);
     this.handles.get(req.sessionId)?.pauseTimeout();
-    void this.feishu.replyCard(row.rootMessageId, decisionCard({
-      requestId, toolName: req.toolName, inputPreview, sessionId: req.sessionId,
-    })).catch(() => {});
+    this.log(`permission ${req.sessionId.slice(0, 8)}: ${req.toolName} -> ${requestId}`);
+
+    // AskUserQuestion：选项渲染成按钮卡片，点选即回答；其余走通用审批卡片
+    const q = req.toolName === 'AskUserQuestion' ? (req.input as any)?.questions?.[0] : null;
+    const card = q?.question && Array.isArray(q.options) && q.options.length
+      ? choiceCard({
+          requestId, sessionId: req.sessionId, question: q.question,
+          options: q.options.map((o: any) => ({ label: String(o.label), description: o.description ? String(o.description) : undefined })),
+        })
+      : decisionCard({
+          requestId, toolName: req.toolName, sessionId: req.sessionId,
+          inputPreview: typeof req.input === 'string' ? req.input : JSON.stringify(req.input ?? {}, null, 0),
+        });
+    void this.feishu.replyCard(row.rootMessageId, card).catch(e => this.log(`replyCard failed: ${e}`));
     return new Promise<PermissionDecision>(resolve => {
       const timer = setTimeout(() => this.resolvePermission(requestId, { behavior: 'deny', message: '审批超时（30 分钟）' }), PERMISSION_TIMEOUT_MS);
       timer.unref?.();

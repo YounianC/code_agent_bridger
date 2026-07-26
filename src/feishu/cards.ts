@@ -47,6 +47,21 @@ export function decisionCard(p: { requestId: string; toolName: string; inputPrev
   };
 }
 
+export interface ChoiceOption { label: string; description?: string }
+
+// AskUserQuestion 的选项渲染成按钮，点选即回答（区别于只有允许/拒绝的审批卡片）
+export function choiceCard(p: { requestId: string; question: string; options: ChoiceOption[]; sessionId: string }): object {
+  const desc = p.options.filter(o => o.description).map(o => `**${o.label}**：${o.description}`).join('\n');
+  return {
+    header: { title: { tag: 'plain_text', content: '🤔 需要你选择' }, template: 'purple' },
+    elements: [
+      { tag: 'div', text: { tag: 'lark_md', content: truncate(p.question, 800) + (desc ? `\n\n${truncate(desc, 600)}` : '') } },
+      { tag: 'action', actions: p.options.slice(0, 6).map((o, i) =>
+        btn(o.label, { action: 'choice', requestId: p.requestId, label: o.label }, i === 0 ? 'primary' : 'default')) },
+    ],
+  };
+}
+
 export function errorCard(p: { summary: string; stderrTail: string }): object {
   return {
     header: { title: { tag: 'plain_text', content: '❌ 轮次失败' }, template: 'red' },

@@ -226,3 +226,25 @@ test('summary line preferred as session title', async () => {
   await new Promise(r => setTimeout(r, 10));
   expect(reg.getSession('sum-1')?.title).toBe('飞书智能体集成与多会话');
 });
+
+test('AskUserQuestion renders option buttons; tapping one returns the choice', async () => {
+  const tp = transcriptWith('x');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: 'go', messageId: 'm1', rootId: 'om_1' });
+  const pending = daemon.handlePermissionRequest({
+    sessionId: 's1', toolName: 'AskUserQuestion',
+    input: { questions: [{ question: '选哪个方案？', header: '方案', options: [
+      { label: '方案 A', description: '快' }, { label: '方案 B', description: '稳' }], multiSelect: false }] },
+  });
+  await new Promise(r => setTimeout(r, 10));
+  const card = feishu.sent.filter(s => s.kind === 'replyCard').pop();
+  const cardStr = JSON.stringify(card!.content);
+  expect(cardStr).toContain('选哪个方案？');
+  expect(cardStr).toContain('方案 A');
+  expect(cardStr).toContain('方案 B');
+  const requestId = cardStr.match(/"requestId":"(\w+)"/)![1];
+  await daemon.handleCardAction({ openId: 'ou_me', messageId: 'om_x', value: { action: 'choice', requestId, label: '方案 B' } });
+  const d = await pending;
+  expect(d.behavior).toBe('deny');
+  expect(d.message).toContain('方案 B');
+});
