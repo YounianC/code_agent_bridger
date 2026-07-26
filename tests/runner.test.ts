@@ -1,0 +1,44 @@
+import { expect, test } from 'vitest';
+import { spawn } from 'node:child_process';
+import path from 'node:path';
+import { runResume, type RunnerEvents } from '../src/runner.js';
+
+const fake = path.resolve('tests/helpers/fake-claude.cjs');
+const collect = () => {
+  const out = { texts: [] as string[], tools: [] as string[], result: null as any, errors: [] as string[] };
+  const ev: RunnerEvents = {
+    onAssistantText: t => out.texts.push(t),
+    onToolActivity: d => out.tools.push(d),
+    onResult: r => { out.result = r; },
+    onError: e => out.errors.push(e),
+  };
+  return { out, ev };
+};
+const opts = (env?: Record<string, string>, timeoutMs?: number) => ({
+  claudeBin: fake, bridgePort: 8747, mcpEntry: '/x/permission-mcp.js', timeoutMs,
+  spawnFn: ((cmd: string, args: string[], o: any) =>
+    spawn(cmd, args, { ...o, env: { ...process.env, ...env } })) as any,
+});
+
+test('parses stream-json into events', async () => {
+  const { out, ev } = collect();
+  const h = runResume({ sessionId: 's1', projectDir: process.cwd() }, '继续', ev, opts());
+  await h.done;
+  expect(out.texts).toEqual(['我先看下代码。']);
+  expect(out.tools).toEqual(['Bash: npm test']);
+  expect(out.result).toEqual({ ok: true, text: '修好了，测试全绿。' });
+  expect(out.errors).toEqual([]);
+});
+
+test('non-zero exit surfaces stderr as error', async () => {
+  const { out, ev } = collect();
+  await runResume({ sessionId: 's1', projectDir: process.cwd() }, 'x', ev, opts({ FAKE_MODE: 'fail' })).done;
+  expect(out.errors.join()).toContain('boom');
+  expect(out.result).toBeNull();
+});
+
+test('timeout kills process and reports error', async () => {
+  const { out, ev } = collect();
+  await runResume({ sessionId: 's1', projectDir: process.cwd() }, 'x', ev, opts({ FAKE_MODE: 'hang' }, 300)).done;
+  expect(out.errors.join()).toContain('超时');
+}, 10_000);
