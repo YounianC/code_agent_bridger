@@ -1,0 +1,115 @@
+import { beforeEach, expect, test } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { BridgeDaemon } from '../src/daemon.js';
+import { Registry } from '../src/db.js';
+import { FakeFeishu } from './helpers/fake-feishu.js';
+import type { RunnerEvents, RunHandle, RunnerOpts } from '../src/runner.js';
+
+let dir: string, reg: Registry, feishu: FakeFeishu, daemon: BridgeDaemon;
+let runs: Array<{ sessionId: string; prompt: string; ev: RunnerEvents; handle: RunHandle & { finish(ok?: boolean): void } }>;
+let clock = { t: 1_000_000 };
+
+function fakeRun(session: { sessionId: string; projectDir: string }, prompt: string, ev: RunnerEvents, _o: RunnerOpts) {
+  let resolveDone!: () => void;
+  const handle = {
+    stop: () => {}, pauseTimeout: () => {}, resumeTimeout: () => {},
+    done: new Promise<void>(r => { resolveDone = r; }),
+    finish(ok = true) { ev.onResult({ ok, text: '完成了' }); resolveDone(); },
+  };
+  runs.push({ sessionId: session.sessionId, prompt, ev, handle });
+  return handle;
+}
+
+function transcriptWith(userText: string): string {
+  const p = path.join(dir, 'proj', 's1.jsonl');
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, JSON.stringify({ type: 'user', message: { role: 'user', content: userText } }) + '\n');
+  return p;
+}
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-d-'));
+  reg = new Registry(path.join(dir, 'db.sqlite'));
+  feishu = new FakeFeishu();
+  runs = [];
+  clock = { t: 1_000_000 };
+  daemon = new BridgeDaemon({
+    cfg: {
+      appId: 'a', appSecret: 's', ownerOpenId: 'ou_me', port: 18750, maxConcurrent: 2,
+      defaultTier: 'normal', projectsDir: path.join(dir, 'projects'), claudeBin: 'claude', bridgeDir: dir,
+    },
+    registry: reg, feishu,
+    probes: { isPidAlive: () => false, transcriptMtimeMs: () => clock.t - 60_000 },
+    now: () => clock.t, runFn: fakeRun as any, mcpEntry: '/x/permission-mcp.js',
+  });
+});
+
+test('SessionStart creates root card with first prompt as title', async () => {
+  const tp = transcriptWith('修复登录 bug');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, cwd: '/p', ppid: 42 });
+  await new Promise(r => setTimeout(r, 10)); // 根卡片发送是异步的
+  expect(feishu.sent[0].kind).toBe('root');
+  expect(JSON.stringify(feishu.sent[0].content)).toContain('修复登录 bug');
+  expect(reg.getSession('s1')?.rootMessageId).toBe('om_1');
+});
+
+test('owner message on idle session delivers via runner and replies result', async () => {
+  const tp = transcriptWith('初始任务');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '继续跑测试', messageId: 'om_9', rootId: 'om_1' });
+  expect(runs.length).toBe(1);
+  expect(runs[0].prompt).toBe('继续跑测试');
+  expect(reg.getSession('s1')?.state).toBe('bridge-running');
+  runs[0].handle.finish();
+  await runs[0].handle.done;
+  await new Promise(r => setTimeout(r, 10));
+  expect(feishu.sent.some(s => s.kind === 'replyText' && String(s.content).includes('完成了'))).toBe(true);
+  expect(reg.getSession('s1')?.state).toBe('idle');
+});
+
+test('non-owner message is ignored', async () => {
+  transcriptWith('x');
+  await daemon.handleIncomingMessage({ openId: 'ou_stranger', text: 'hack', messageId: 'om_9', rootId: 'om_1' });
+  expect(runs.length).toBe(0);
+});
+
+test('message while bridge-running queues, then auto-delivers merged after done', async () => {
+  const tp = transcriptWith('x');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '第一条', messageId: 'm1', rootId: 'om_1' });
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '第二条', messageId: 'm2', rootId: 'om_1' });
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '第三条', messageId: 'm3', rootId: 'om_1' });
+  expect(runs.length).toBe(1);
+  expect(reg.queueLength('s1')).toBe(2);
+  runs[0].handle.finish();
+  await runs[0].handle.done;
+  await new Promise(r => setTimeout(r, 10));
+  expect(runs.length).toBe(2);
+  expect(runs[1].prompt).toBe('第二条\n\n第三条');
+});
+
+test('permission request posts decision card, card action resolves allow', async () => {
+  const tp = transcriptWith('x');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: 'go', messageId: 'm1', rootId: 'om_1' });
+  const pending = daemon.handlePermissionRequest({ sessionId: 's1', toolName: 'Bash', input: { command: 'rm -rf x' } });
+  await new Promise(r => setTimeout(r, 10));
+  const card = feishu.sent.find(s => s.kind === 'replyCard' && JSON.stringify(s.content).includes('权限审批'));
+  expect(card).toBeTruthy();
+  const requestId = JSON.stringify(card!.content).match(/"requestId":"(\w+)"/)![1];
+  await daemon.handleCardAction({ openId: 'ou_me', messageId: 'om_x', value: { action: 'permission', requestId, decision: 'allow' } });
+  expect(await pending).toEqual({ behavior: 'allow' });
+});
+
+test('tier command updates tier and quiet suppresses assistant text', async () => {
+  const tp = transcriptWith('x');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: tp, ppid: 42 });
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '/quiet', messageId: 'm1', rootId: 'om_1' });
+  expect(reg.getSession('s1')?.tier).toBe('quiet');
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: 'go', messageId: 'm2', rootId: 'om_1' });
+  const before = feishu.sent.length;
+  runs[0].ev.onAssistantText('中间进度');
+  expect(feishu.sent.length).toBe(before); // quiet 不推中间文本
+});

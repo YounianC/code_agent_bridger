@@ -1,0 +1,369 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { BridgeConfig } from './config.js';
+import { Registry } from './db.js';
+import type { CardAction, FeishuPort, IncomingMessage } from './feishu/port.js';
+import { decisionCard, errorCard, rootCard, truncate } from './feishu/cards.js';
+import { parseIncoming } from './feishu/commands.js';
+import { BridgeServer } from './hooks/endpoint.js';
+import {
+  ARCHIVE_AFTER_MS, decideDelivery, effectiveState, finalCheck, livePidProbe, type Probes,
+} from './state.js';
+import { readIncremental } from './transcript.js';
+import { runResume, type RunHandle } from './runner.js';
+import { startWatcher } from './watcher.js';
+import type { HookEvent, PermissionDecision, SessionRow } from './types.js';
+
+const PERMISSION_TIMEOUT_MS = 1_800_000;
+
+export interface DaemonDeps {
+  cfg: BridgeConfig; registry: Registry; feishu: FeishuPort; probes?: Probes;
+  now?: () => number; runFn?: typeof runResume; mcpEntry: string;
+  log?: (s: string) => void;
+}
+
+export class BridgeDaemon {
+  private cfg: BridgeConfig; private reg: Registry; private feishu: FeishuPort;
+  private probes: Probes; private now: () => number; private runFn: typeof runResume;
+  private mcpEntry: string; private log: (s: string) => void;
+  private handles = new Map<string, RunHandle>();
+  private pendingPerms = new Map<string, {
+    resolve: (d: PermissionDecision) => void; sessionId: string; timer: NodeJS.Timeout;
+  }>();
+  private permSeq = 0;
+  private registrations = new Set<Promise<void>>();
+  private server?: BridgeServer;
+  private watcher?: { close(): Promise<void> };
+  private sweepTimer?: NodeJS.Timeout;
+
+  constructor(d: DaemonDeps) {
+    this.cfg = d.cfg; this.reg = d.registry; this.feishu = d.feishu;
+    this.probes = d.probes ?? livePidProbe; this.now = d.now ?? Date.now;
+    this.runFn = d.runFn ?? runResume; this.mcpEntry = d.mcpEntry;
+    this.log = d.log ?? (() => {});
+    this.feishu.onMessage(m => { void this.handleIncomingMessage(m); });
+    this.feishu.onCardAction(a => { void this.handleCardAction(a); });
+  }
+
+  // ---- 生命周期 ----
+
+  async start(): Promise<void> {
+    await this.feishu.start();
+    this.server = new BridgeServer({
+      onHookEvent: ev => this.handleHookEvent(ev),
+      onPermissionRequest: req => this.handlePermissionRequest(req),
+      getStatus: () => ({
+        sessions: this.reg.listSessions().length,
+        running: this.handles.size,
+        pendingPermissions: this.pendingPerms.size,
+      }),
+    });
+    await this.server.listen(this.cfg.port);
+    this.recover();
+    this.watcher = startWatcher(this.cfg.projectsDir, {
+      onNewTranscript: p => this.registerSession(p.sessionId, p.transcriptPath, p.projectDir),
+      onTranscriptChange: p => this.handleTranscriptChange(p),
+    });
+    this.sweepTimer = setInterval(() => this.sweep(), 3_600_000);
+    this.sweepTimer.unref?.();
+    this.log(`daemon started on 127.0.0.1:${this.cfg.port}`);
+  }
+
+  async stop(): Promise<void> {
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    await this.watcher?.close();
+    await this.server?.close();
+    for (const h of this.handles.values()) h.stop();
+  }
+
+  private recover(): void {
+    try {
+      for (const projDir of fs.readdirSync(this.cfg.projectsDir)) {
+        const abs = path.join(this.cfg.projectsDir, projDir);
+        try { if (!fs.statSync(abs).isDirectory()) continue; } catch { continue; }
+        for (const f of fs.readdirSync(abs)) {
+          if (!f.endsWith('.jsonl')) continue;
+          const tp = path.join(abs, f);
+          const sessionId = path.basename(f, '.jsonl');
+          try {
+            if (!this.reg.getSession(sessionId) && this.now() - fs.statSync(tp).mtimeMs < ARCHIVE_AFTER_MS) {
+              this.registerSession(sessionId, tp, abs);
+            }
+          } catch { /* 单个文件异常不阻塞恢复 */ }
+        }
+      }
+    } catch { /* projectsDir 不存在则跳过 */ }
+    for (const s of this.reg.listSessions(['bridge-running'])) {
+      this.reg.updateSession(s.sessionId, { state: 'idle' });
+      if (s.rootMessageId) void this.feishu.replyText(s.rootMessageId, '⚠️ daemon 重启，上一轮已中断，可重发消息').catch(() => {});
+      void this.tryDeliver(s.sessionId);
+    }
+    for (const s of this.reg.listSessions(['idle', 'local-active'])) {
+      if (this.reg.queueLength(s.sessionId) > 0) void this.tryDeliver(s.sessionId);
+    }
+  }
+
+  // ---- 会话注册（异步，带屏障） ----
+
+  private registerSession(sessionId: string, transcriptPath: string, projectDir: string, pid?: number): void {
+    const p = this.doRegister(sessionId, transcriptPath, projectDir, pid)
+      .catch(e => this.log(`register ${sessionId} failed: ${e}`));
+    this.registrations.add(p);
+    void p.finally(() => this.registrations.delete(p));
+  }
+
+  private async doRegister(sessionId: string, transcriptPath: string, projectDir: string, pid?: number): Promise<void> {
+    const now = this.now();
+    let row = this.reg.upsertSession({ sessionId, projectDir, transcriptPath, tier: this.cfg.defaultTier, now });
+    const patch: Partial<SessionRow> = { lastActivityAt: now };
+    if (pid != null) patch.pid = pid;
+    if (!row.title) {
+      let title = '新会话';
+      try {
+        const { turns } = readIncremental(transcriptPath, 0);
+        const first = turns.find(t => t.type === 'user');
+        if (first) title = first.text.slice(0, 60);
+      } catch { /* 转录暂不可读 */ }
+      patch.title = title;
+    }
+    this.reg.updateSession(sessionId, patch);
+    row = this.reg.getSession(sessionId)!;
+    if (!row.rootMessageId) {
+      const { messageId } = await this.feishu.sendRootCard(this.cfg.ownerOpenId, this.buildRootCard(row));
+      this.reg.updateSession(sessionId, { rootMessageId: messageId, threadId: messageId });
+    }
+  }
+
+  private settled(): Promise<void> {
+    return Promise.all([...this.registrations]).then(() => {});
+  }
+
+  // ---- 事件入口 ----
+
+  handleHookEvent(ev: HookEvent): void {
+    const row = this.reg.getSession(ev.session_id);
+    switch (ev.hook_event_name) {
+      case 'SessionStart': {
+        const tp = ev.transcript_path ?? row?.transcriptPath;
+        if (!tp) return;
+        this.registerSession(ev.session_id, tp, ev.cwd ?? path.dirname(tp), ev.ppid);
+        return;
+      }
+      case 'Stop': {
+        if (!row) {
+          if (ev.transcript_path) this.registerSession(ev.session_id, ev.transcript_path, path.dirname(ev.transcript_path), ev.ppid);
+          return;
+        }
+        const patch: Partial<SessionRow> = { lastActivityAt: this.now() };
+        if (ev.ppid != null) patch.pid = ev.ppid;
+        try {
+          const { turns, newOffset } = readIncremental(row.transcriptPath, row.readOffset);
+          patch.readOffset = newOffset;
+          const lastAssistant = [...turns].reverse().find(t => t.type === 'assistant');
+          if (lastAssistant && row.tier !== 'quiet' && row.rootMessageId && row.state !== 'bridge-running') {
+            void this.feishu.replyText(row.rootMessageId, truncate(lastAssistant.text)).catch(() => {});
+          }
+        } catch { /* 转录读取失败不阻塞 */ }
+        this.reg.updateSession(ev.session_id, patch);
+        return;
+      }
+      case 'Notification': {
+        if (!row?.rootMessageId || row.state === 'bridge-running') return;
+        const suffix = ev.message ? `：${ev.message}` : '';
+        void this.feishu.replyText(row.rootMessageId, `⏳ 会话正在等待你的输入/授权，请回到电脑处理${suffix}`).catch(() => {});
+        return;
+      }
+      case 'SessionEnd': {
+        if (!row) return;
+        this.reg.updateSession(ev.session_id, { pid: null, lastActivityAt: this.now() });
+        this.refreshRootCard(this.reg.getSession(ev.session_id)!);
+        void this.tryDeliver(ev.session_id);
+        return;
+      }
+    }
+  }
+
+  async handleIncomingMessage(m: IncomingMessage): Promise<void> {
+    await this.settled();
+    if (m.openId !== this.cfg.ownerOpenId) return;
+    const key = m.rootId ?? m.threadId;
+    if (!key) {
+      void this.feishu.replyText(m.messageId, '请在某个会话的线程内回复（对会话根卡片点“回复”）').catch(() => {});
+      return;
+    }
+    const row = this.reg.getByThread(key) ?? (m.threadId ? this.reg.getByThread(m.threadId) : undefined);
+    if (!row) return;
+    if (m.threadId && row.threadId !== m.threadId) this.reg.updateSession(row.sessionId, { threadId: m.threadId });
+    const root = row.rootMessageId!;
+    const cmd = parseIncoming(m.text);
+
+    switch (cmd.kind) {
+      case 'tier': {
+        this.reg.updateSession(row.sessionId, { tier: cmd.tier });
+        this.refreshRootCard(this.reg.getSession(row.sessionId)!);
+        void this.feishu.replyText(root, `已切换档位：${cmd.tier}`).catch(() => {});
+        return;
+      }
+      case 'status': {
+        const cur = this.reg.getSession(row.sessionId)!;
+        const eff = cur.state === 'bridge-running' || cur.state === 'archived'
+          ? cur.state : effectiveState(cur, this.now(), this.probes);
+        void this.feishu.replyText(root,
+          `状态：${eff}\n档位：${cur.tier}\n队列：${this.reg.queueLength(cur.sessionId)} 条\n最近活动：${new Date(cur.lastActivityAt).toLocaleString()}`,
+        ).catch(() => {});
+        return;
+      }
+      case 'stop': {
+        const h = this.handles.get(row.sessionId);
+        if (h) { h.stop(); void this.feishu.replyText(root, '🛑 已请求终止当前轮次').catch(() => {}); }
+        else void this.feishu.replyText(root, '当前没有飞书驱动的轮次').catch(() => {});
+        return;
+      }
+      case 'now': {
+        await this.tryDeliver(row.sessionId, true);
+        return;
+      }
+      case 'text': {
+        this.reg.enqueue(row.sessionId, cmd.text, this.now());
+        const decision = decideDelivery(this.reg.getSession(row.sessionId)!, this.now(), this.probes);
+        if (decision === 'deliver') await this.tryDeliver(row.sessionId);
+        else if (decision === 'queue-local-active') void this.feishu.replyText(root, '🖥️ 会话正在电脑上活跃，已排队（发送 /now 强制投递）').catch(() => {});
+        else if (decision === 'queue-busy') void this.feishu.replyText(root, '⏳ 会话忙碌中，已排队').catch(() => {});
+        else void this.feishu.replyText(root, '⚪ 会话已归档，不再接收消息').catch(() => {});
+        return;
+      }
+    }
+  }
+
+  async handleCardAction(a: CardAction): Promise<void> {
+    await this.settled();
+    if (a.openId !== this.cfg.ownerOpenId) return;
+    const v = a.value ?? {};
+    if (v.action === 'tier' && v.sessionId && v.tier) {
+      this.reg.updateSession(v.sessionId, { tier: v.tier as SessionRow['tier'] });
+      const row = this.reg.getSession(v.sessionId);
+      if (row) this.refreshRootCard(row);
+      return;
+    }
+    if (v.action === 'permission' && v.requestId) {
+      if (v.decision === 'allow') this.resolvePermission(v.requestId, { behavior: 'allow' });
+      else if (v.decision === 'deny-explain') this.resolvePermission(v.requestId, { behavior: 'deny', message: '用户拒绝，请等待其在线程中的补充说明后再继续' });
+      else this.resolvePermission(v.requestId, { behavior: 'deny', message: '用户拒绝' });
+    }
+  }
+
+  handleTranscriptChange(p: { sessionId: string; transcriptPath: string }): void {
+    const row = this.reg.getSession(p.sessionId);
+    if (!row) return;
+    const wasIdle = row.state !== 'bridge-running' && row.state !== 'archived'
+      && effectiveState(row, this.now(), this.probes) === 'idle';
+    this.reg.updateSession(p.sessionId, { lastActivityAt: this.now() });
+    if (row.state === 'bridge-running') return;
+    if (wasIdle) this.refreshRootCard(this.reg.getSession(p.sessionId)!);
+  }
+
+  async handlePermissionRequest(req: { sessionId: string; toolName: string; input: unknown }): Promise<PermissionDecision> {
+    await this.settled();
+    const row = this.reg.getSession(req.sessionId);
+    if (!row?.rootMessageId) return { behavior: 'deny', message: 'unknown session' };
+    const requestId = `r${++this.permSeq}`;
+    const inputPreview = typeof req.input === 'string' ? req.input : JSON.stringify(req.input ?? {}, null, 0);
+    this.handles.get(req.sessionId)?.pauseTimeout();
+    void this.feishu.replyCard(row.rootMessageId, decisionCard({
+      requestId, toolName: req.toolName, inputPreview, sessionId: req.sessionId,
+    })).catch(() => {});
+    return new Promise<PermissionDecision>(resolve => {
+      const timer = setTimeout(() => this.resolvePermission(requestId, { behavior: 'deny', message: '审批超时（30 分钟）' }), PERMISSION_TIMEOUT_MS);
+      timer.unref?.();
+      this.pendingPerms.set(requestId, { resolve, sessionId: req.sessionId, timer });
+    });
+  }
+
+  resolvePermission(requestId: string, d: PermissionDecision): void {
+    const pending = this.pendingPerms.get(requestId);
+    if (!pending) return; // 幂等：重复点击/超时后点击均忽略
+    clearTimeout(pending.timer);
+    this.pendingPerms.delete(requestId);
+    this.handles.get(pending.sessionId)?.resumeTimeout();
+    pending.resolve(d);
+  }
+
+  // ---- 投递 ----
+
+  async tryDeliver(sessionId: string, force = false): Promise<void> {
+    const row = this.reg.getSession(sessionId);
+    if (!row || row.state === 'archived') return;
+    if (this.handles.has(sessionId)) return;
+    if (this.handles.size >= this.cfg.maxConcurrent) return;
+    if (!force && !finalCheck(row, this.now(), this.probes)) return;
+    const prompt = this.reg.dequeueAllMerged(sessionId);
+    if (!prompt) return;
+
+    this.reg.updateSession(sessionId, { state: 'bridge-running' });
+    this.refreshRootCard(this.reg.getSession(sessionId)!);
+    const root = row.rootMessageId!;
+    const tier = () => this.reg.getSession(sessionId)?.tier ?? 'normal';
+
+    const handle = this.runFn(
+      { sessionId, projectDir: row.projectDir },
+      prompt,
+      {
+        onAssistantText: t => {
+          if (tier() !== 'quiet') void this.feishu.replyText(root, truncate(t)).catch(() => {});
+        },
+        onToolActivity: d => {
+          if (tier() === 'verbose') void this.feishu.replyText(root, `🔧 ${d}`).catch(() => {});
+        },
+        onResult: r => {
+          void this.feishu.replyText(root, truncate(`${r.ok ? '✅' : '⚠️'} ${r.text}`)).catch(() => {});
+        },
+        onError: e => {
+          const [summary, ...rest] = e.split('\n');
+          void this.feishu.replyCard(root, errorCard({ summary, stderrTail: rest.join('\n') })).catch(() => {});
+        },
+      },
+      { claudeBin: this.cfg.claudeBin, bridgePort: this.cfg.port, mcpEntry: this.mcpEntry },
+    );
+    this.handles.set(sessionId, handle);
+    void handle.done.then(() => {
+      this.handles.delete(sessionId);
+      const cur = this.reg.getSession(sessionId);
+      if (cur && cur.state === 'bridge-running') {
+        // 飞书驱动的轮次写过转录，消费掉偏移避免 Stop 逻辑重复推送
+        let readOffset = cur.readOffset;
+        try { readOffset = readIncremental(cur.transcriptPath, cur.readOffset).newOffset; } catch {}
+        this.reg.updateSession(sessionId, { state: 'idle', lastActivityAt: this.now(), readOffset });
+        this.refreshRootCard(this.reg.getSession(sessionId)!);
+      }
+      void this.tryDeliver(sessionId);
+    });
+  }
+
+  // ---- 维护 ----
+
+  sweep(): void {
+    for (const s of this.reg.listSessions(['local-active', 'idle'])) {
+      if (this.now() - s.lastActivityAt > ARCHIVE_AFTER_MS) {
+        this.reg.updateSession(s.sessionId, { state: 'archived' });
+        this.refreshRootCard(this.reg.getSession(s.sessionId)!);
+      }
+    }
+  }
+
+  // ---- 内部 ----
+
+  private buildRootCard(row: SessionRow): object {
+    const state = row.state === 'bridge-running' || row.state === 'archived'
+      ? row.state : effectiveState(row, this.now(), this.probes);
+    const base = path.basename(row.projectDir);
+    const projectName = base.includes('-') ? base.split('-').filter(Boolean).pop()! : base;
+    return rootCard({
+      title: row.title ?? '新会话', projectName, state, tier: row.tier, sessionId: row.sessionId,
+    });
+  }
+
+  private refreshRootCard(row: SessionRow): void {
+    if (!row.rootMessageId) return;
+    void this.feishu.updateCard(row.rootMessageId, this.buildRootCard(row)).catch(() => {});
+  }
+}
