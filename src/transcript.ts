@@ -49,6 +49,20 @@ export function extractSummary(filePath: string): string | null {
   } catch { return null; }
 }
 
+// 转录首行的消息 uuid：分叉出的转录完整拷贝原历史，首行 uuid 相同即可判定同源
+export function firstLineKey(filePath: string): string | null {
+  try {
+    for (const line of headLines(filePath)) {
+      if (!line.trim()) continue;
+      try {
+        const j = JSON.parse(line);
+        return (typeof j.uuid === 'string' && j.uuid) || (typeof j.leafUuid === 'string' && j.leafUuid) || null;
+      } catch { return null; }
+    }
+  } catch { /* 文件不可读 */ }
+  return null;
+}
+
 // 转录每行都带真实 cwd 字段；watcher 注册的会话拿不到 hook 的 cwd，从这里补
 export function extractCwd(filePath: string): string | null {
   try {

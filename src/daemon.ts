@@ -9,7 +9,7 @@ import { BridgeServer } from './hooks/endpoint.js';
 import {
   ARCHIVE_AFTER_MS, decideDelivery, effectiveState, finalCheck, livePidProbe, type Probes,
 } from './state.js';
-import { extractCwd, extractSummary, readIncremental } from './transcript.js';
+import { extractCwd, extractSummary, firstLineKey, readIncremental } from './transcript.js';
 import { runResume, type RunHandle } from './runner.js';
 import { startWatcher } from './watcher.js';
 import type { HookEvent, PermissionDecision, SessionRow } from './types.js';
@@ -149,13 +149,48 @@ export class BridgeDaemon {
     }
     this.reg.updateSession(sessionId, patch);
     row = this.reg.getSession(sessionId)!;
-    if (sendCard && !row.rootMessageId && !isBadTitle(row.title)) {
-      // 只给有真实用户消息的会话发卡片——空白会话（切换/新建 tab 产生）不打扰
-      const { messageId } = await this.feishu.sendRootCard(this.cfg.ownerOpenId, this.buildRootCard(row));
-      this.reg.updateSession(sessionId, { rootMessageId: messageId, threadId: messageId });
-    } else if (row.rootMessageId && patch.title && patch.title !== PLACEHOLDER_TITLE && patch.title !== prevTitle) {
+    if (!row.rootMessageId) {
+      // 分叉跟随：桌面端在双写后会把会话另存为新 id（完整拷贝历史），线程应跟随新分支而不是新建卡片
+      const origin = this.findForkOrigin(sessionId, transcriptPath);
+      if (origin) {
+        this.log(`fork-follow: ${origin.sessionId.slice(0, 8)} -> ${sessionId.slice(0, 8)}`);
+        this.reg.updateSession(origin.sessionId, { rootMessageId: null, threadId: null, state: 'archived' });
+        this.reg.requeue(origin.sessionId, sessionId);
+        let size = 0;
+        try { size = fs.statSync(transcriptPath).size; } catch { /* 保持 0 */ }
+        this.reg.updateSession(sessionId, {
+          rootMessageId: origin.rootMessageId, threadId: origin.threadId,
+          tier: origin.tier, readOffset: size, // 历史内容已在线程里，不重复推送
+        });
+        this.refreshRootCard(this.reg.getSession(sessionId)!);
+        void this.feishu.replyText(origin.rootMessageId!, '🔀 会话在本地分叉延续，线程已自动跟随新分支').catch(() => {});
+        return;
+      }
+      if (sendCard && !isBadTitle(row.title)) {
+        // 只给有真实用户消息的会话发卡片——空白会话（切换/新建 tab 产生）不打扰
+        const { messageId } = await this.feishu.sendRootCard(this.cfg.ownerOpenId, this.buildRootCard(row));
+        this.reg.updateSession(sessionId, { rootMessageId: messageId, threadId: messageId });
+      }
+    } else if (patch.title && patch.title !== PLACEHOLDER_TITLE && patch.title !== prevTitle) {
       this.refreshRootCard(row); // 占位标题补齐后刷新卡片
     }
+  }
+
+  // 在同一转录目录下找首行 uuid 相同且文件不大于新转录的已绑定会话（分叉源）
+  private findForkOrigin(sessionId: string, transcriptPath: string): SessionRow | null {
+    const key = firstLineKey(transcriptPath);
+    if (!key) return null;
+    let newSize = 0;
+    try { newSize = fs.statSync(transcriptPath).size; } catch { return null; }
+    const candidates = this.reg.listSessions()
+      .filter(s => s.sessionId !== sessionId && s.rootMessageId
+        && path.dirname(s.transcriptPath) === path.dirname(transcriptPath))
+      .filter(s => {
+        try { return fs.statSync(s.transcriptPath).size <= newSize && firstLineKey(s.transcriptPath) === key; }
+        catch { return false; }
+      });
+    if (!candidates.length) return null;
+    return candidates.sort((a, b) => b.lastActivityAt - a.lastActivityAt)[0];
   }
 
   private settled(): Promise<void> {

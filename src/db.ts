@@ -75,6 +75,10 @@ export class Registry {
     return rows.map(r => r.text).join('\n\n');
   }
 
+  requeue(fromSessionId: string, toSessionId: string): void {
+    this.db.prepare('UPDATE queue SET session_id = ? WHERE session_id = ?').run(toSessionId, fromSessionId);
+  }
+
   queueLength(id: string): number {
     return (this.db.prepare('SELECT COUNT(*) c FROM queue WHERE session_id = ?').get(id) as any).c;
   }

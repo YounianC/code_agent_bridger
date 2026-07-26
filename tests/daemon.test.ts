@@ -248,3 +248,33 @@ test('AskUserQuestion renders option buttons; tapping one returns the choice', a
   expect(d.behavior).toBe('deny');
   expect(d.message).toContain('方案 B');
 });
+
+test('fork continuation rebinds thread instead of creating a new card', async () => {
+  const projects = path.join(dir, 'projects', '-Users-me-app');
+  fs.mkdirSync(projects, { recursive: true });
+  const l1 = JSON.stringify({ type: 'user', uuid: 'u1', cwd: '/real/app', message: { role: 'user', content: '原始任务' } });
+  const l2 = JSON.stringify({ type: 'assistant', uuid: 'u2', message: { role: 'assistant', content: [{ type: 'text', text: '好的' }] } });
+  const tp1 = path.join(projects, 'orig-1.jsonl');
+  fs.writeFileSync(tp1, l1 + '\n' + l2 + '\n');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 'orig-1', transcript_path: tp1, ppid: 42 });
+  await new Promise(r => setTimeout(r, 10));
+  expect(reg.getSession('orig-1')?.rootMessageId).toBe('om_1');
+
+  // 分叉：完整拷贝原历史 + 新增一轮，新 session id
+  const tp2 = path.join(projects, 'fork-1.jsonl');
+  fs.writeFileSync(tp2, l1 + '\n' + l2 + '\n'
+    + JSON.stringify({ type: 'user', uuid: 'u3', message: { role: 'user', content: '桌面上继续说的话' } }) + '\n');
+  daemon.handleHookEvent({ hook_event_name: 'SessionStart', session_id: 'fork-1', transcript_path: tp2, ppid: 43 });
+  await new Promise(r => setTimeout(r, 10));
+
+  expect(feishu.sent.filter(s => s.kind === 'root').length).toBe(1); // 不新建卡片
+  expect(reg.getSession('fork-1')?.rootMessageId).toBe('om_1');      // 线程跟随分叉
+  expect(reg.getSession('orig-1')?.rootMessageId).toBeNull();
+  expect(reg.getSession('orig-1')?.state).toBe('archived');
+
+  // 老线程里的消息现在路由到分叉会话
+  reg.updateSession('fork-1', { pid: null });
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '继续', messageId: 'm1', rootId: 'om_1' });
+  expect(runs.length).toBe(1);
+  expect(runs[0].sessionId).toBe('fork-1');
+});
