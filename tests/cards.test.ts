@@ -1,12 +1,5 @@
 import { expect, test } from 'vitest';
-import { decisionCard, rootCard, stateBadge, truncate } from '../src/feishu/cards.js';
-
-test('stateBadge maps all states', () => {
-  expect(stateBadge('local-active')).toBe('🟢');
-  expect(stateBadge('idle')).toBe('🌙');
-  expect(stateBadge('bridge-running')).toBe('⚙️');
-  expect(stateBadge('archived')).toBe('⚪');
-});
+import { decisionCard, menuCard, sessionListCard, truncate } from '../src/feishu/cards.js';
 
 test('truncate at 2000 chars with marker', () => {
   expect(truncate('短文本')).toBe('短文本');
@@ -16,14 +9,29 @@ test('truncate at 2000 chars with marker', () => {
   expect(out.endsWith('（已截断）')).toBe(true);
 });
 
-test('rootCard contains badge, title and tier buttons', () => {
-  const card = JSON.stringify(rootCard({
-    title: '修复登录 bug', projectName: 'my-app', state: 'idle', tier: 'normal', sessionId: 's1',
-  }));
-  expect(card).toContain('🌙');
-  expect(card).toContain('修复登录 bug');
-  expect(card).toContain('my-app');
-  expect(card).toContain('"tier":"verbose"');
+test('menuCard shows current session and navigation', () => {
+  const card = JSON.stringify(menuCard({ current: { label: '[app] 修复登录', status: '空闲' }, watching: ['[x] 看着的'] }));
+  expect(card).toContain('[app] 修复登录');
+  expect(card).toContain('"action":"list"');
+  expect(card).toContain('"action":"release"');
+  expect(card).not.toContain('"action":"tier"');
+  expect(card).toContain('看着的');
+  const empty = JSON.stringify(menuCard({ current: null, watching: [] }));
+  expect(empty).toContain('还没有选中会话');
+  expect(empty).not.toContain('"action":"tier"');
+});
+
+test('sessionListCard renders switch/watch buttons and paging', () => {
+  const card = JSON.stringify(sessionListCard({ kind: 'recent', page: 1, hasMore: true, items: [
+    { sessionId: 's1', label: '[a] 一', ago: '刚刚', status: '', isCurrent: true, watched: false },
+    { sessionId: 's2', label: '[a] 二', ago: '1 天前', status: '🖥️ 电脑上运行中', isCurrent: false, watched: true },
+  ] }));
+  expect(card).toContain('9. [a] 一');
+  expect(card).toContain('当前会话');
+  expect(card).toContain('"action":"switch","sessionId":"s2"');
+  expect(card).toContain('"action":"unwatch","sessionId":"s2"');
+  expect(card).toContain('"page":"0"');
+  expect(card).toContain('"page":"2"');
 });
 
 test('decisionCard carries requestId in button values', () => {

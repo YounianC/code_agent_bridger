@@ -5,7 +5,6 @@ import path from 'node:path';
 
 export interface RunnerEvents {
   onAssistantText(text: string): void;
-  onToolActivity(desc: string): void;
   onResult(r: { ok: boolean; text: string }): void;
   onError(err: string): void;
 }
@@ -18,15 +17,8 @@ export interface RunnerOpts {
   permissionMode?: 'auto' | 'default' | 'acceptEdits' | 'bypassPermissions';
 }
 
-function briefInput(input: any): string {
-  if (input?.command) return String(input.command);
-  if (input?.file_path) return String(input.file_path);
-  const s = JSON.stringify(input ?? {});
-  return s.length > 120 ? s.slice(0, 120) + '…' : s;
-}
-
 export function runResume(
-  session: { sessionId: string; projectDir: string },
+  session: { sessionId: string; projectDir: string; isNew?: boolean },
   prompt: string, ev: RunnerEvents, opts: RunnerOpts,
 ): RunHandle {
   const spawnFn = opts.spawnFn ?? nodeSpawn;
@@ -41,7 +33,8 @@ export function runResume(
   }));
 
   const args = [
-    '-p', prompt, '--resume', session.sessionId,
+    // 新会话用 --session-id 指定 id，之后才能按 id 续跑
+    '-p', prompt, session.isNew ? '--session-id' : '--resume', session.sessionId,
     '--output-format', 'stream-json', '--verbose',
     '--permission-prompt-tool', 'mcp__bridge__approve',
     '--mcp-config', mcpConfigPath,
@@ -85,7 +78,6 @@ export function runResume(
       if (j.type === 'assistant' && Array.isArray(j.message?.content)) {
         for (const b of j.message.content) {
           if (b.type === 'text' && b.text) ev.onAssistantText(b.text);
-          if (b.type === 'tool_use') ev.onToolActivity(`${b.name}: ${briefInput(b.input)}`);
         }
       } else if (j.type === 'result') {
         gotResult = true;

@@ -2,6 +2,7 @@ import { expect, test } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 import { Registry } from '../src/db.js';
 
 function reg() {
@@ -13,13 +14,26 @@ test('upsert creates with defaults, second upsert keeps state', () => {
   const r = reg();
   const row = r.upsertSession({ sessionId: 's1', projectDir: '/p', transcriptPath: '/t.jsonl', now: 100 });
   expect(row.state).toBe('local-active');
-  expect(row.tier).toBe('normal');
   expect(row.readOffset).toBe(0);
-  r.updateSession('s1', { state: 'idle', rootMessageId: 'om_1', threadId: 'th_1' });
+  r.updateSession('s1', { state: 'idle' });
   const again = r.upsertSession({ sessionId: 's1', projectDir: '/p', transcriptPath: '/t.jsonl', now: 200 });
   expect(again.state).toBe('idle');
-  expect(r.getByThread('om_1')?.sessionId).toBe('s1');
-  expect(r.getByThread('th_1')?.sessionId).toBe('s1');
+});
+
+test('old database with legacy thread/tier columns still works', () => {
+  const p = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-db-old-')), 'db.sqlite');
+  const old = new Database(p);
+  old.exec(`CREATE TABLE sessions (
+    session_id TEXT PRIMARY KEY, project_dir TEXT NOT NULL, transcript_path TEXT NOT NULL,
+    root_message_id TEXT, thread_id TEXT, state TEXT NOT NULL DEFAULT 'local-active',
+    tier TEXT NOT NULL DEFAULT 'normal', last_activity_at INTEGER NOT NULL,
+    pid INTEGER, read_offset INTEGER NOT NULL DEFAULT 0, title TEXT)`);
+  old.close();
+  const r = new Registry(p);
+  const row = r.upsertSession({ sessionId: 's1', projectDir: '/p', transcriptPath: '/t.jsonl', now: 1 });
+  expect(row.sessionId).toBe('s1');
+  r.updateSession('s1', { title: 'x' });
+  expect(r.getSession('s1')?.title).toBe('x');
 });
 
 test('queue merges FIFO and clears', () => {

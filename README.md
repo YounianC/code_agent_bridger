@@ -1,14 +1,14 @@
 # code-agent-bridger
 
-把 Claude Code 会话桥接到飞书：进度与决策实时推送到飞书会话线程，人离开电脑后可在飞书里继续驱动 agent 干活。
+把 Claude Code 会话桥接到飞书：在机器人单聊里点菜单选会话、直接发消息驱动它干活，进度与决策实时推回飞书。
 
 ## 架构
 
 ```
 ┌─ 飞书云 ─────────────┐        ┌─ 本地 Mac ──────────────────────────────┐
 │  机器人单聊           │  长连接 │  bridged (daemon, Node/TS 单进程)        │
-│  · 会话线程 × N      │◄──────►│  ├─ 飞书连接器（收消息/卡片回调，发卡片） │
-│  · 决策卡片           │        │  ├─ 会话注册表（session ↔ thread, SQLite）│
+│  · 菜单/会话列表卡片  │◄──────►│  ├─ 飞书连接器（收消息/卡片回调，发卡片） │
+│  · 决策卡片           │        │  ├─ 会话注册表（当前会话指针, SQLite）    │
 └──────────────────────┘        │  ├─ 路由/状态机（忙碌检测、消息队列）      │
                                 │  └─ Runner（claude --resume -p 无头续跑） │
                                 │       ▲ 本地 HTTP (127.0.0.1)            │
@@ -47,35 +47,42 @@ bridge start           # 前台运行 daemon（可配 launchd 自启，见下）
 
 ## 使用方式
 
-- 在终端或 Claude Code 桌面 App 里照常开会话，飞书机器人单聊里会出现该会话的根消息卡片。
-- 会话的进度、决策、结果都在这条根消息的**回复线程**里；在哪条线程回复，消息就发给哪个会话。
-- 人离开电脑后，在线程里发消息即可驱动会话继续（headless resume）；权限请求会变成审批卡片。
+默认安静：电脑上开会话不会往飞书推任何东西。离开电脑时在机器人单聊里：
 
-### 线程内命令
+1. 发 **「菜单」**（或 `/m`），点 **🕘 最近会话** / **📌 置顶会话**（和桌面 App 侧边栏置顶一致）。
+2. 点某个会话的 **▶️ 切换**：它成为「当前会话」，卡片上显示它最近一轮对话。
+3. 之后直接发消息就是发给当前会话（headless resume）；输出顶部的灰色 `[项目] 标题` 标明来自哪个会话。
+4. 回电脑前点 **↩️ 交还电脑**（或发「交还」）：不再把消息发给它，并提示在桌面执行 `/refresh-session <标题>` 刷新界面。
+
+- **🆕 新会话**：选项目目录，下一条消息就是新会话的开场。
+- **👁 看进度**：只看不聊。被关注的会话（和当前会话）在电脑上有进展时推送到飞书；其余会话一律不推。
+- 权限请求和 AskUserQuestion 会变成审批/选择卡片，点完原地变成终态。
+- 桌面会话续跑前会自动停掉它空闲的常驻进程（保证桌面之后接上完整记忆）；桌面上正在跑时消息排队，跑完自动投递。
+
+### 消息命令
 
 | 命令 | 作用 |
 |---|---|
-| `/quiet` `/normal` `/verbose` | 切换该会话的推送档位（默认 normal） |
-| `/status` | 查看状态、队列、最近活动时间 |
+| `菜单` `/m` `/menu` | 打开菜单卡片 |
+| `交还` `/back` | 交还当前会话给电脑 |
+| `/status` | 查看当前会话状态、队列、最近活动时间 |
 | `/stop` | 终止飞书驱动的当前轮次 |
-| `/now` | 强制立即投递排队消息（明知本地开着，风险自担） |
-
-### 状态徽标
-
-🟢 本地活跃 · 🌙 闲置可续跑 · ⚙️ 飞书驱动中 · ⚪ 已归档（7 天无活动）
+| `/now` | 强制立即投递排队消息（不会打断桌面上正在跑的轮次） |
 
 ## launchd 自启（可选）
 
-编辑 `assets/com.younian.bridge.plist`：`REPLACE_WITH_NODE_PATH` 换成 `which node` 的结果，`REPLACE_WITH_ABS_PATH` 换成本仓库绝对路径，然后：
+编辑 `assets/com.younian.bridge.plist`：`REPLACE_WITH_NODE_PATH` 换成 `which node` 的结果，`REPLACE_WITH_ABS_PATH` 换成本仓库绝对路径，`REPLACE_WITH_CLAUDE_BIN_DIR` 换成 `dirname $(which claude)`（launchd 的 PATH 里没有它，续跑会找不到 claude），然后：
 
 ```bash
 cp assets/com.younian.bridge.plist ~/Library/LaunchAgents/
-launchctl load ~/Library/LaunchAgents/com.younian.bridge.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.younian.bridge.plist
 ```
+
+之后登录即启动、崩溃或被杀 10 秒内自动拉起，不随终端或桌面 App 退出。改代码后 `npm run build`，再 `launchctl kickstart -k gui/$(id -u)/com.younian.bridge` 重启；停用用 `launchctl bootout gui/$(id -u)/com.younian.bridge`。
 
 ## 已知边界
 
 - **正开着的交互会话无法注入消息**（无官方 API）：此时飞书消息会排队，等会话闲置后自动投递。
-- **回电脑先切一下会话**：飞书驱动的轮次写入同一转录文件，桌面 App 切换会话时会重新加载看到完整历史；不切换直接说话可能基于旧历史分叉（人工约定，见 spec §2）。
+- **桌面界面不会自动显示飞书的轮次**：记忆已同步（续跑前停掉了桌面空闲进程），但界面缓存要靠 `/refresh-session`（归档再恢复）刷新，或重启 App。
 - **hooks 在会话进程启动时加载**：`bridge install-hooks` 之后**新开**的会话（终端和桌面 App 都）正常触发 hooks；安装前已开着的会话不会触发，由转录文件监听兜底（发现会话、推送活动、从转录 cwd 字段还原项目目录），缺失的只是"等待授权提醒"这类 hook 专属事件。（2026-07 实测：macOS 桌面 App 的 hooks 正常触发，早前"不触发"的结论是安装时序造成的误判；Windows 桌面 App 仍有已知 bug #22138。）
 - 其余待验证项见 spec §10 与 `docs/manual-acceptance.md`。

@@ -2,8 +2,6 @@ export interface IncomingMessage {
   openId: string;
   text: string;
   messageId: string;
-  rootId?: string;
-  threadId?: string;
 }
 
 export interface CardAction {
@@ -12,13 +10,13 @@ export interface CardAction {
   value: Record<string, string>;
 }
 
+// 单聊模式：所有消息都直接发到机器人与 owner 的单聊，不再使用线程回复
 export interface FeishuPort {
   start(): Promise<void>;
-  sendRootCard(openId: string, card: object): Promise<{ messageId: string }>;
+  sendCard(openId: string, card: object): Promise<{ messageId: string }>;
+  sendText(openId: string, text: string): Promise<{ messageId: string }>;
+  sendMd(openId: string, md: string): Promise<{ messageId: string }>;
   updateCard(messageId: string, card: object): Promise<void>;
-  replyText(rootMessageId: string, text: string): Promise<{ messageId: string }>;
-  replyMd(rootMessageId: string, md: string): Promise<{ messageId: string }>;
-  replyCard(rootMessageId: string, card: object): Promise<{ messageId: string }>;
   addReaction(messageId: string, emoji: string): Promise<void>;
   onMessage(h: (m: IncomingMessage) => void): void;
   onCardAction(h: (a: CardAction) => void): void;

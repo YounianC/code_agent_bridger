@@ -1,14 +1,3 @@
-import type { SessionState, Tier } from '../types.js';
-
-const BADGES: Record<SessionState, string> = {
-  'local-active': '🟢', idle: '🌙', 'bridge-running': '⚙️', archived: '⚪',
-};
-const STATE_TEXT: Record<SessionState, string> = {
-  'local-active': '本地活跃', idle: '闲置可续跑', 'bridge-running': '飞书驱动中', archived: '已归档',
-};
-
-export function stateBadge(s: SessionState): string { return BADGES[s]; }
-
 export function truncate(text: string, max = 2000): string {
   return text.length <= max ? text : text.slice(0, max - 6) + '\n（已截断）';
 }
@@ -17,26 +6,96 @@ const btn = (label: string, value: object, type = 'default') => ({
   tag: 'button', text: { tag: 'plain_text', content: label }, type, value,
 });
 
-export function rootCard(p: { title: string; projectName: string; state: SessionState; tier: Tier; sessionId: string }): object {
+const md = (content: string) => ({ tag: 'markdown', content });
+const UPDATABLE = { update_multi: true, wide_screen_mode: true };
+
+// ---- 单聊交互：菜单 / 会话列表 / 选项目 ----
+
+export interface CurrentInfo { label: string; status: string }
+
+export function menuCard(p: { current: CurrentInfo | null; pendingNewDir?: string | null; watching: string[] }): object {
+  const lines: string[] = [];
+  if (p.current) lines.push(`**当前会话**：${p.current.label}\n${p.current.status}\n直接发消息即发给它`);
+  else if (p.pendingNewDir) lines.push(`**下一条消息将新开会话**\n目录：\`${p.pendingNewDir}\``);
+  else lines.push('**还没有选中会话**\n点「最近会话」或「置顶会话」选一个，之后直接发消息即可');
+  if (p.watching.length) lines.push(`👁 正在看进度：${p.watching.join('、')}`);
   return {
-    config: { update_multi: true },
-    header: {
-      title: { tag: 'plain_text', content: `${stateBadge(p.state)} [${p.projectName}] ${truncate(p.title, 60)}` },
-      template: p.state === 'bridge-running' ? 'orange' : p.state === 'archived' ? 'grey' : 'blue',
-    },
+    config: UPDATABLE,
+    header: { title: { tag: 'plain_text', content: '🤖 Claude 会话菜单' }, template: 'blue' },
     elements: [
-      { tag: 'div', text: { tag: 'lark_md', content: `状态：${stateBadge(p.state)} ${STATE_TEXT[p.state]}\n档位：**${p.tier}**` } },
-      { tag: 'action', actions: (['quiet', 'normal', 'verbose'] as Tier[]).map(t =>
-        btn(t === p.tier ? `● ${t}` : t, { action: 'tier', tier: t, sessionId: p.sessionId })) },
+      md(lines.join('\n\n')),
+      { tag: 'action', actions: [
+        btn('🕘 最近会话', { action: 'list', page: '0' }, 'primary'),
+        btn('📌 置顶会话', { action: 'pinned' }),
+        btn('🆕 新会话', { action: 'new' }),
+      ] },
+      { tag: 'action', actions: [
+        btn('⏹ 停止', { action: 'stop' }),
+        btn('↩️ 交还电脑', { action: 'release' }),
+      ] },
     ],
   };
 }
 
-export function decisionCard(p: { requestId: string; toolName: string; inputPreview: string; sessionId: string }): object {
+export interface SessionItem {
+  sessionId: string; label: string; ago: string; status: string; isCurrent: boolean; watched: boolean;
+}
+
+export function sessionListCard(p: { kind: 'recent' | 'pinned'; items: SessionItem[]; page: number; hasMore: boolean }): object {
+  const head = p.kind === 'recent' ? '🕘 最近会话' : '📌 置顶会话';
+  const elements: object[] = [];
+  if (!p.items.length) {
+    elements.push(md(p.kind === 'pinned' ? '桌面 App 侧边栏里还没有置顶会话' : '没有找到会话'));
+  }
+  p.items.forEach((it, i) => {
+    const n = p.page * 8 + i + 1;
+    elements.push(md(`**${n}. ${it.label}**\n<font color='grey'>${it.ago}${it.status ? ' · ' + it.status : ''}</font>`));
+    const ctx = { kind: p.kind, page: String(p.page) };
+    elements.push({ tag: 'action', actions: [
+      it.isCurrent
+        ? btn('✅ 当前会话', { action: 'menu' })
+        : btn('▶️ 切换', { action: 'switch', sessionId: it.sessionId }, 'primary'),
+      it.watched
+        ? btn('🙈 不看了', { action: 'unwatch', sessionId: it.sessionId, ...ctx })
+        : btn('👁 看进度', { action: 'watch', sessionId: it.sessionId, ...ctx }),
+    ] });
+  });
+  const nav: object[] = [];
+  if (p.kind === 'recent' && p.page > 0) nav.push(btn('⬅️ 上一页', { action: 'list', page: String(p.page - 1) }));
+  if (p.kind === 'recent' && p.hasMore) nav.push(btn('下一页 ➡️', { action: 'list', page: String(p.page + 1) }));
+  nav.push(btn('🏠 菜单', { action: 'menu' }));
+  elements.push({ tag: 'action', actions: nav });
+  return { config: UPDATABLE, header: { title: { tag: 'plain_text', content: head }, template: 'blue' }, elements };
+}
+
+export function projectPickCard(dirs: string[]): object {
+  const elements: object[] = [md('选择新会话的项目目录，之后发的第一条消息就是新会话的开场')];
+  for (let i = 0; i < dirs.length; i += 2) {
+    elements.push({ tag: 'action', actions: dirs.slice(i, i + 2).map(d =>
+      btn(d.split('/').filter(Boolean).pop() ?? d, { action: 'newdir', dir: d })) });
+  }
+  elements.push({ tag: 'action', actions: [btn('🏠 菜单', { action: 'menu' })] });
+  return { config: UPDATABLE, header: { title: { tag: 'plain_text', content: '🆕 新会话' }, template: 'green' }, elements };
+}
+
+// 菜单/列表上点击后的简短结果（原地替换卡片）
+export function noticeCard(title: string, body: string, back = true): object {
+  return {
+    config: UPDATABLE,
+    header: { title: { tag: 'plain_text', content: title }, template: 'green' },
+    elements: [md(body), ...(back ? [{ tag: 'action', actions: [btn('🏠 菜单', { action: 'menu' })] }] : [])],
+  };
+}
+
+// ---- 审批 / 选择 ----
+
+export function decisionCard(p: { requestId: string; toolName: string; inputPreview: string; sessionId: string; label?: string }): object {
   const v = (decision: string) => ({ action: 'permission', requestId: p.requestId, decision });
   return {
+    config: UPDATABLE,
     header: { title: { tag: 'plain_text', content: '🔐 权限审批' }, template: 'red' },
     elements: [
+      ...(p.label ? [md(`<font color='grey'>${p.label}</font>`)] : []),
       { tag: 'div', text: { tag: 'lark_md', content: `**${p.toolName}**\n\`\`\`\n${truncate(p.inputPreview, 500)}\n\`\`\`` } },
       { tag: 'action', actions: [
         btn('✅ 允许', v('allow'), 'primary'),
@@ -50,11 +109,13 @@ export function decisionCard(p: { requestId: string; toolName: string; inputPrev
 export interface ChoiceOption { label: string; description?: string }
 
 // AskUserQuestion 的选项渲染成按钮，点选即回答（区别于只有允许/拒绝的审批卡片）
-export function choiceCard(p: { requestId: string; question: string; options: ChoiceOption[]; sessionId: string }): object {
+export function choiceCard(p: { requestId: string; question: string; options: ChoiceOption[]; sessionId: string; label?: string }): object {
   const desc = p.options.filter(o => o.description).map(o => `**${o.label}**：${o.description}`).join('\n');
   return {
+    config: UPDATABLE,
     header: { title: { tag: 'plain_text', content: '🤔 需要你选择' }, template: 'purple' },
     elements: [
+      ...(p.label ? [md(`<font color='grey'>${p.label}</font>`)] : []),
       { tag: 'div', text: { tag: 'lark_md', content: truncate(p.question, 800) + (desc ? `\n\n${truncate(desc, 600)}` : '') } },
       { tag: 'action', actions: p.options.slice(0, 6).map((o, i) =>
         btn(o.label, { action: 'choice', requestId: p.requestId, label: o.label }, i === 0 ? 'primary' : 'default')) },

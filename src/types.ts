@@ -1,14 +1,10 @@
 export type SessionState = 'local-active' | 'idle' | 'bridge-running' | 'archived';
-export type Tier = 'quiet' | 'normal' | 'verbose';
 
 export interface SessionRow {
   sessionId: string;
   projectDir: string;
   transcriptPath: string;
-  rootMessageId: string | null;
-  threadId: string | null;
   state: SessionState;
-  tier: Tier;
   lastActivityAt: number; // epoch ms
   pid: number | null;     // hook 上报的 claude 进程 PID
   readOffset: number;     // 转录已读字节偏移

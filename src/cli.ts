@@ -21,9 +21,9 @@ async function setup() {
   rl.close();
   saveConfig({ appId, appSecret, ownerOpenId }, bridgeDir);
   const feishu = new FeishuClient({ appId, appSecret });
-  const { messageId } = await feishu.sendRootCard(ownerOpenId, {
+  const { messageId } = await feishu.sendCard(ownerOpenId, {
     header: { title: { tag: 'plain_text', content: '✅ bridge 配置成功' }, template: 'green' },
-    elements: [{ tag: 'div', text: { tag: 'lark_md', content: '收到这条消息说明配置正确。' } }],
+    elements: [{ tag: 'div', text: { tag: 'lark_md', content: '收到这条消息说明配置正确。给机器人发「菜单」开始使用。' } }],
   });
   console.log(`配置已保存，测试消息已发送（${messageId}）`);
 }

@@ -50,8 +50,6 @@ export class FeishuClient implements FeishuPort {
           openId: data.sender?.sender_id?.open_id ?? '',
           text,
           messageId: msg.message_id ?? '',
-          rootId: msg.root_id,
-          threadId: msg.thread_id,
         };
         this.msgHandlers.forEach(h => h(m));
       },
@@ -68,40 +66,24 @@ export class FeishuClient implements FeishuPort {
     this.ws.start({ eventDispatcher });
   }
 
-  async sendRootCard(openId: string, card: object) {
+  private async send(openId: string, msgType: string, content: object) {
     const res: any = await withRetry(() => this.client.im.message.create({
       params: { receive_id_type: 'open_id' },
-      data: { receive_id: openId, msg_type: 'interactive', content: JSON.stringify(card) },
+      data: { receive_id: openId, msg_type: msgType, content: JSON.stringify(content) },
     }));
     return { messageId: res.data.message_id as string };
   }
+
+  sendCard(openId: string, card: object) { return this.send(openId, 'interactive', card); }
+  sendText(openId: string, text: string) { return this.send(openId, 'text', { text }); }
+  // 用卡片 markdown 元素渲染（text 消息不解析 Markdown）
+  sendMd(openId: string, md: string) { return this.sendCard(openId, { elements: [{ tag: 'markdown', content: md }] }); }
 
   async updateCard(messageId: string, card: object) {
     await withRetry(() => this.client.im.message.patch({
       path: { message_id: messageId },
       data: { content: JSON.stringify(card) },
     }));
-  }
-
-  async replyText(root: string, text: string) {
-    const res: any = await withRetry(() => this.client.im.message.reply({
-      path: { message_id: root },
-      data: { msg_type: 'text', content: JSON.stringify({ text }), reply_in_thread: true },
-    }));
-    return { messageId: res.data.message_id as string };
-  }
-
-  async replyMd(root: string, md: string) {
-    // 用卡片 markdown 元素渲染（text 消息不解析 Markdown）
-    return this.replyCard(root, { elements: [{ tag: 'markdown', content: md }] });
-  }
-
-  async replyCard(root: string, card: object) {
-    const res: any = await withRetry(() => this.client.im.message.reply({
-      path: { message_id: root },
-      data: { msg_type: 'interactive', content: JSON.stringify(card), reply_in_thread: true },
-    }));
-    return { messageId: res.data.message_id as string };
   }
 
   async addReaction(messageId: string, emoji: string) {

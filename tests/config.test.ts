@@ -14,7 +14,6 @@ test('save then load roundtrip, defaults filled', () => {
   expect(cfg.ownerOpenId).toBe('ou_x');
   expect(cfg.port).toBe(8747);
   expect(cfg.maxConcurrent).toBe(2);
-  expect(cfg.defaultTier).toBe('normal');
   expect(cfg.claudeBin).toBe('claude');
 });
 

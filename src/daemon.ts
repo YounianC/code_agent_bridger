@@ -4,19 +4,38 @@ import path from 'node:path';
 import type { BridgeConfig } from './config.js';
 import { Registry } from './db.js';
 import type { CardAction, FeishuPort, IncomingMessage } from './feishu/port.js';
-import { choiceCard, decisionCard, errorCard, resolvedCard, rootCard, truncate } from './feishu/cards.js';
+import {
+  choiceCard, decisionCard, errorCard, menuCard, noticeCard, projectPickCard, resolvedCard,
+  sessionListCard, truncate, type SessionItem,
+} from './feishu/cards.js';
 import { parseIncoming } from './feishu/commands.js';
 import { BridgeServer } from './hooks/endpoint.js';
 import {
-  ARCHIVE_AFTER_MS, decideDelivery, effectiveState, finalCheck, livePidProbe, type Probes,
+  ARCHIVE_AFTER_MS, decideDelivery, finalCheck, livePidProbe, type Probes,
 } from './state.js';
-import { extractCwd, extractSummary, firstLineKey, readIncremental } from './transcript.js';
+import {
+  extractCwd, extractFirstUserText, extractSummary, firstLineKey, readIncremental, readTailTurns,
+} from './transcript.js';
 import { runResume, type RunHandle } from './runner.js';
 import { startWatcher } from './watcher.js';
+import {
+  DESKTOP_ENTRYPOINT, prepareForHeadless, realDesktopOps, suppressRespawn, type DesktopOps,
+} from './desktop.js';
 import type { HookEvent, PermissionDecision, SessionRow } from './types.js';
 
 const PERMISSION_TIMEOUT_MS = 1_800_000;
+const DESKTOP_BUSY_RETRY_MS = 15_000;  // 桌面上正在跑/刚有活动时，隔多久再试投递
+const RESPAWN_CHECK_MS = 5_000;        // 续跑期间检查桌面是否把进程拉回来的间隔
+const PUSH_DEBOUNCE_MS = 2_000;        // 本地活动推送的合并窗口
+const DESK_INDEX_TTL_MS = 30_000;      // 桌面会话标题索引缓存
+const PAGE_SIZE = 8;
+const RECENT_MAX = 80;                 // 最近会话最多翻到多少条
 const PLACEHOLDER_TITLE = '新会话';
+
+// meta 表键：单聊里的「当前会话」「看进度的会话」「下一条消息新开会话的目录」
+const META_CURRENT = 'current';
+const META_WATCHING = 'watching';
+const META_NEW_DIR = 'newDir';
 
 // 合成消息（命令注入/skill 注入/系统提示）不适合做标题
 function isSyntheticText(t: string): boolean {
@@ -28,11 +47,32 @@ function isBadTitle(t: string | null): boolean {
   return !t || t === PLACEHOLDER_TITLE || isSyntheticText(t);
 }
 
+function oneLine(t: string, max = 60): string {
+  const s = t.replace(/\s+/g, ' ').trim();
+  return s.length > max ? s.slice(0, max - 1) + '…' : s;
+}
+
+function ago(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return '刚刚';
+  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
+  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
+  return `${Math.floor(s / 86400)} 天前`;
+}
+
+// Claude 转录目录名：cwd 里非字母数字的字符都换成 '-'
+export function transcriptDirFor(projectsDir: string, cwd: string): string {
+  return path.join(projectsDir, cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+}
+
 export interface DaemonDeps {
   cfg: BridgeConfig; registry: Registry; feishu: FeishuPort; probes?: Probes;
   now?: () => number; runFn?: typeof runResume; mcpEntry: string;
   log?: (s: string) => void;
+  desktop?: DesktopOps;
 }
+
+interface TranscriptFile { sessionId: string; transcriptPath: string; mtimeMs: number }
 
 export class BridgeDaemon {
   private cfg: BridgeConfig; private reg: Registry; private feishu: FeishuPort;
@@ -51,12 +91,20 @@ export class BridgeDaemon {
   private server?: BridgeServer;
   private watcher?: { close(): Promise<void> };
   private sweepTimer?: NodeJS.Timeout;
+  private desktop: DesktopOps;
+  private starting = new Set<string>();                 // tryDeliver 异步准备中的会话，防并发重复启动
+  private blocked = new Map<string, 'desktop-busy'>();  // 最近一次未能投递的原因（用于给飞书提示）
+  private retryTimers = new Map<string, NodeJS.Timeout>();
+  private pushTimers = new Map<string, NodeJS.Timeout>();
+  private fresh = new Set<string>();                    // 飞书上新开、还没有转录的会话（首轮用 --session-id）
+  private deskCache?: { at: number; index: Map<string, string> };
 
   constructor(d: DaemonDeps) {
     this.cfg = d.cfg; this.reg = d.registry; this.feishu = d.feishu;
     this.probes = d.probes ?? livePidProbe; this.now = d.now ?? Date.now;
     this.runFn = d.runFn ?? runResume; this.mcpEntry = d.mcpEntry;
     this.log = d.log ?? (() => {});
+    this.desktop = d.desktop ?? realDesktopOps();
     this.feishu.onMessage(m => { void this.handleIncomingMessage(m); });
     this.feishu.onCardAction(a => { void this.handleCardAction(a); });
   }
@@ -72,6 +120,7 @@ export class BridgeDaemon {
         sessions: this.reg.listSessions().length,
         running: this.handles.size,
         pendingPermissions: this.pendingPerms.size,
+        current: this.currentId(),
       }),
     });
     await this.server.listen(this.cfg.port);
@@ -87,32 +136,22 @@ export class BridgeDaemon {
 
   async stop(): Promise<void> {
     if (this.sweepTimer) clearInterval(this.sweepTimer);
+    for (const t of [...this.retryTimers.values(), ...this.pushTimers.values()]) clearTimeout(t);
+    this.retryTimers.clear(); this.pushTimers.clear();
     await this.watcher?.close();
     await this.server?.close();
     for (const h of this.handles.values()) h.stop();
   }
 
   recover(): void {
-    try {
-      for (const projDir of fs.readdirSync(this.cfg.projectsDir)) {
-        const abs = path.join(this.cfg.projectsDir, projDir);
-        try { if (!fs.statSync(abs).isDirectory()) continue; } catch { continue; }
-        for (const f of fs.readdirSync(abs)) {
-          if (!f.endsWith('.jsonl')) continue;
-          const tp = path.join(abs, f);
-          const sessionId = path.basename(f, '.jsonl');
-          try {
-            if (!this.reg.getSession(sessionId) && this.now() - fs.statSync(tp).mtimeMs < ARCHIVE_AFTER_MS) {
-              // 存量会话只登记不发卡片，等下次真实活动再懒发，避免首次启动刷屏
-              this.registerSession(sessionId, tp, abs, undefined, false);
-            }
-          } catch { /* 单个文件异常不阻塞恢复 */ }
-        }
+    for (const f of this.scanTranscripts()) {
+      if (!this.reg.getSession(f.sessionId) && this.now() - f.mtimeMs < ARCHIVE_AFTER_MS) {
+        this.registerSession(f.sessionId, f.transcriptPath, path.dirname(f.transcriptPath));
       }
-    } catch { /* projectsDir 不存在则跳过 */ }
+    }
     for (const s of this.reg.listSessions(['bridge-running'])) {
       this.reg.updateSession(s.sessionId, { state: 'idle' });
-      if (s.rootMessageId) this.send('recover notice', this.feishu.replyText(s.rootMessageId, '⚠️ daemon 重启，上一轮已中断，可重发消息'));
+      this.out(s.sessionId, '⚠️ daemon 重启，上一轮已中断，可重发消息');
       void this.tryDeliver(s.sessionId);
     }
     for (const s of this.reg.listSessions(['idle', 'local-active'])) {
@@ -122,83 +161,90 @@ export class BridgeDaemon {
 
   // ---- 会话注册（异步，带屏障） ----
 
-  private registerSession(sessionId: string, transcriptPath: string, projectDir: string, pid?: number, sendCard = true): void {
-    if (this.regInFlight.has(sessionId)) return; // 每会话注册互斥，防止并发重复发卡片
-    const p = this.doRegister(sessionId, transcriptPath, projectDir, pid, sendCard)
+  private registerSession(sessionId: string, transcriptPath: string, projectDir: string, pid?: number): void {
+    if (this.regInFlight.has(sessionId)) return; // 每会话注册互斥
+    const p = this.doRegister(sessionId, transcriptPath, projectDir, pid)
       .catch(e => this.log(`register ${sessionId} failed: ${e}`));
     this.regInFlight.set(sessionId, p);
     this.registrations.add(p);
     void p.finally(() => { this.regInFlight.delete(sessionId); this.registrations.delete(p); });
   }
 
-  private async doRegister(sessionId: string, transcriptPath: string, projectDir: string, pid?: number, sendCard = true): Promise<void> {
+  private async doRegister(sessionId: string, transcriptPath: string, projectDir: string, pid?: number): Promise<void> {
     const now = this.now();
-    let row = this.reg.upsertSession({ sessionId, projectDir, transcriptPath, tier: this.cfg.defaultTier, now });
+    const isNew = !this.reg.getSession(sessionId);
+    const row = this.reg.upsertSession({ sessionId, projectDir, transcriptPath, now });
     const patch: Partial<SessionRow> = { lastActivityAt: now };
     if (pid != null) patch.pid = pid;
-    const prevTitle = row.title;
-    if (isBadTitle(prevTitle)) {
-      // 占位标题允许重试；优先用 Claude 自动生成的会话摘要（与桌面 App 标题一致），退化到首条提问
-      let title = PLACEHOLDER_TITLE;
-      const summary = extractSummary(transcriptPath);
-      if (summary) title = summary.slice(0, 60);
-      else {
-        try {
-          const { turns } = readIncremental(transcriptPath, 0);
-          const first = turns.find(t => t.type === 'user' && !isSyntheticText(t.text));
-          if (first) title = first.text.slice(0, 60);
-        } catch { /* 转录暂不可读 */ }
-      }
-      patch.title = title;
+    if (isBadTitle(row.title)) {
+      const t = this.extractTitle(transcriptPath);
+      patch.title = t ?? row.title ?? PLACEHOLDER_TITLE;
     }
     this.reg.updateSession(sessionId, patch);
-    row = this.reg.getSession(sessionId)!;
-    if (!row.rootMessageId) {
-      // 分叉跟随：桌面端在双写后会把会话另存为新 id（完整拷贝历史），线程应跟随新分支而不是新建卡片
-      const origin = this.findForkOrigin(sessionId, transcriptPath);
-      if (origin) {
-        this.log(`fork-follow: ${origin.sessionId.slice(0, 8)} -> ${sessionId.slice(0, 8)}`);
-        this.reg.updateSession(origin.sessionId, { rootMessageId: null, threadId: null, state: 'archived' });
-        this.reg.requeue(origin.sessionId, sessionId);
-        let size = 0;
-        try { size = fs.statSync(transcriptPath).size; } catch { /* 保持 0 */ }
-        this.reg.updateSession(sessionId, {
-          rootMessageId: origin.rootMessageId, threadId: origin.threadId,
-          tier: origin.tier, readOffset: size, // 历史内容已在线程里，不重复推送
-        });
-        this.refreshRootCard(this.reg.getSession(sessionId)!);
-        this.send('fork-follow notice', this.feishu.replyText(origin.rootMessageId!, '🔀 会话在本地分叉延续，线程已自动跟随新分支'));
-        return;
-      }
-      if (sendCard && !isBadTitle(row.title)) {
-        // 只给有真实用户消息的会话发卡片——空白会话（切换/新建 tab 产生）不打扰
-        const { messageId } = await this.feishu.sendRootCard(this.cfg.ownerOpenId, this.buildRootCard(row));
-        this.reg.updateSession(sessionId, { rootMessageId: messageId, threadId: messageId });
-      }
-    } else if (patch.title && patch.title !== PLACEHOLDER_TITLE && patch.title !== prevTitle) {
-      this.refreshRootCard(row); // 占位标题补齐后刷新卡片
-    }
+    if (!isNew) return;
+    // 分叉跟随：桌面端在双写后会把会话另存为新 id（完整拷贝历史），当前/看进度的指针跟随新分支
+    const origin = this.findForkOrigin(sessionId, transcriptPath);
+    if (!origin) return;
+    this.log(`fork-follow: ${origin.sessionId.slice(0, 8)} -> ${sessionId.slice(0, 8)}`);
+    this.reg.updateSession(origin.sessionId, { state: 'archived' });
+    this.reg.requeue(origin.sessionId, sessionId);
+    let size = 0;
+    try { size = fs.statSync(transcriptPath).size; } catch { /* 保持 0 */ }
+    this.reg.updateSession(sessionId, { readOffset: size }); // 历史已推过，不重复
+    if (this.currentId() === origin.sessionId) this.reg.setMeta(META_CURRENT, sessionId);
+    const w = this.watching();
+    if (w.includes(origin.sessionId)) this.setWatching(w.map(x => x === origin.sessionId ? sessionId : x));
+    this.out(sessionId, '🔀 会话在本地分叉延续，已自动跟随新分支');
   }
 
-  // 在同一转录目录下找首行 uuid 相同且文件不大于新转录的已绑定会话（分叉源）
+  private extractTitle(transcriptPath: string): string | null {
+    const s = extractSummary(transcriptPath) ?? extractFirstUserText(transcriptPath, isSyntheticText);
+    return s ? oneLine(s) : null;
+  }
+
+  // 在同一转录目录下找首行 uuid 相同、文件不大于新转录、且被关注（当前/看进度/有积压）的会话
   private findForkOrigin(sessionId: string, transcriptPath: string): SessionRow | null {
+    const followed = new Set([this.currentId(), ...this.watching(), ...this.reg.queuedSessionIds()]);
+    const candidates = this.reg.listSessions()
+      .filter(s => s.sessionId !== sessionId && followed.has(s.sessionId)
+        && path.dirname(s.transcriptPath) === path.dirname(transcriptPath));
+    if (!candidates.length) return null;
     const key = firstLineKey(transcriptPath);
     if (!key) return null;
     let newSize = 0;
     try { newSize = fs.statSync(transcriptPath).size; } catch { return null; }
-    const candidates = this.reg.listSessions()
-      .filter(s => s.sessionId !== sessionId && s.rootMessageId
-        && path.dirname(s.transcriptPath) === path.dirname(transcriptPath))
-      .filter(s => {
-        try { return fs.statSync(s.transcriptPath).size <= newSize && firstLineKey(s.transcriptPath) === key; }
-        catch { return false; }
-      });
-    if (!candidates.length) return null;
-    return candidates.sort((a, b) => b.lastActivityAt - a.lastActivityAt)[0];
+    const hits = candidates.filter(s => {
+      try { return fs.statSync(s.transcriptPath).size <= newSize && firstLineKey(s.transcriptPath) === key; }
+      catch { return false; }
+    });
+    return hits.sort((a, b) => b.lastActivityAt - a.lastActivityAt)[0] ?? null;
   }
 
   private settled(): Promise<void> {
     return Promise.all([...this.registrations]).then(() => {});
+  }
+
+  // ---- 当前会话 / 看进度 ----
+
+  private currentId(): string | null { return this.reg.getMeta(META_CURRENT); }
+
+  private watching(): string[] {
+    try { return JSON.parse(this.reg.getMeta(META_WATCHING) ?? '[]'); } catch { return []; }
+  }
+
+  private setWatching(ids: string[]): void {
+    this.reg.setMeta(META_WATCHING, ids.length ? JSON.stringify([...new Set(ids)]) : null);
+  }
+
+  private isFollowed(id: string): boolean {
+    return this.currentId() === id || this.watching().includes(id);
+  }
+
+  // 开始关注时从文件末尾读起：历史不补推，只推之后的新进展
+  private syncOffset(id: string): void {
+    const row = this.reg.getSession(id);
+    if (!row) return;
+    try { this.reg.updateSession(id, { readOffset: fs.statSync(row.transcriptPath).size }); } catch { /* 新会话还没有转录 */ }
   }
 
   // ---- 事件入口 ----
@@ -214,141 +260,210 @@ export class BridgeDaemon {
       }
       case 'Stop': {
         if (!row) {
-          if (ev.transcript_path) this.registerSession(ev.session_id, ev.transcript_path, path.dirname(ev.transcript_path), ev.ppid);
+          if (ev.transcript_path) this.registerSession(ev.session_id, ev.transcript_path, ev.cwd ?? path.dirname(ev.transcript_path), ev.ppid);
           return;
         }
         const patch: Partial<SessionRow> = { lastActivityAt: this.now() };
         if (ev.ppid != null) patch.pid = ev.ppid;
-        try {
-          const { turns, newOffset } = readIncremental(row.transcriptPath, row.readOffset);
-          patch.readOffset = newOffset;
-          const lastAssistant = [...turns].reverse().find(t => t.type === 'assistant');
-          if (lastAssistant && row.tier !== 'quiet' && row.rootMessageId && row.state !== 'bridge-running') {
-            // 把本轮的用户提问一并带上，线程里才有完整上下文
-            const userTurns = turns.filter(t => t.type === 'user' && !isSyntheticText(t.text));
-            const lastUser = userTurns[userTurns.length - 1];
-            const parts = lastUser ? [`🧑 ${truncate(lastUser.text, 300)}`, '---', truncate(lastAssistant.text)] : [truncate(lastAssistant.text)];
-            this.send('stop push', this.feishu.replyMd(row.rootMessageId, parts.join('\n\n')));
-          }
-        } catch { /* 转录读取失败不阻塞 */ }
         this.reg.updateSession(ev.session_id, patch);
+        if (this.isFollowed(ev.session_id)) this.flushPush(ev.session_id); // 一轮结束，立即推
         return;
       }
       case 'Notification': {
-        if (!row?.rootMessageId || row.state === 'bridge-running') return;
+        if (!row || row.state === 'bridge-running' || !this.isFollowed(row.sessionId)) return;
         const suffix = ev.message ? `：${ev.message}` : '';
-        this.send('notification push', this.feishu.replyText(row.rootMessageId, `⏳ 会话正在等待你的输入/授权，请回到电脑处理${suffix}`));
+        this.out(row.sessionId, `⏳ 会话正在等待你的输入/授权，请回到电脑处理${suffix}`);
         return;
       }
       case 'SessionEnd': {
         if (!row) return;
         this.reg.updateSession(ev.session_id, { pid: null, lastActivityAt: this.now() });
-        this.refreshRootCard(this.reg.getSession(ev.session_id)!);
         void this.tryDeliver(ev.session_id);
         return;
       }
     }
   }
 
+  handleTranscriptChange(p: { sessionId: string; transcriptPath: string }): void {
+    const row = this.reg.getSession(p.sessionId);
+    if (!row) {
+      this.registerSession(p.sessionId, p.transcriptPath, path.dirname(p.transcriptPath));
+      return;
+    }
+    if (isBadTitle(row.title) && row.state !== 'archived') {
+      this.registerSession(p.sessionId, row.transcriptPath, row.projectDir); // 补占位标题
+    }
+    this.reg.updateSession(p.sessionId, { lastActivityAt: this.now() });
+    if (row.state === 'bridge-running' || !this.isFollowed(p.sessionId)) return;
+    this.schedulePush(p.sessionId);
+  }
+
+  // 本地（电脑上）的进展：合并一小段时间后推送新增的对话
+  private schedulePush(id: string): void {
+    if (this.pushTimers.has(id)) return;
+    const t = setTimeout(() => { this.pushTimers.delete(id); this.flushPush(id); }, PUSH_DEBOUNCE_MS);
+    t.unref?.();
+    this.pushTimers.set(id, t);
+  }
+
+  private flushPush(id: string): void {
+    const pending = this.pushTimers.get(id);
+    if (pending) { clearTimeout(pending); this.pushTimers.delete(id); }
+    const row = this.reg.getSession(id);
+    if (!row || row.state === 'bridge-running' || !this.isFollowed(id)) return;
+    let turns; let newOffset;
+    try { ({ turns, newOffset } = readIncremental(row.transcriptPath, row.readOffset)); } catch { return; }
+    this.reg.updateSession(id, { readOffset: newOffset });
+    const parts = turns
+      .filter(t => !(t.type === 'user' && isSyntheticText(t.text)))
+      .map(t => t.type === 'user' ? `🧑 ${truncate(t.text, 300)}` : t.text);
+    if (!parts.length) return;
+    this.out(id, truncate(`🖥️ 电脑上的进展\n\n${parts.join('\n\n---\n\n')}`, 3000));
+  }
+
   async handleIncomingMessage(m: IncomingMessage): Promise<void> {
     await this.settled();
     if (m.openId !== this.cfg.ownerOpenId) return;
-    const key = m.rootId ?? m.threadId;
-    if (!key) {
-      this.send('no-thread hint', this.feishu.replyText(m.messageId, '请在某个会话的线程内回复（对会话根卡片点“回复”）'));
-      return;
-    }
-    const row = this.reg.getByThread(key) ?? (m.threadId ? this.reg.getByThread(m.threadId) : undefined);
-    if (!row) return;
-    if (m.threadId && row.threadId !== m.threadId) this.reg.updateSession(row.sessionId, { threadId: m.threadId });
-    const root = row.rootMessageId!;
     const cmd = parseIncoming(m.text);
+    if (cmd.kind === 'menu') { this.send('menu', this.feishu.sendCard(this.cfg.ownerOpenId, this.buildMenu())); return; }
+    if (cmd.kind === 'release') { this.text(this.release()); return; }
+
+    const cur = this.currentId();
+    const row = cur ? this.reg.getSession(cur) : undefined;
+    if (cmd.kind !== 'text' && !row) { this.text('还没有选中会话，发「菜单」选择一个'); return; }
 
     switch (cmd.kind) {
-      case 'tier': {
-        this.reg.updateSession(row.sessionId, { tier: cmd.tier });
-        this.refreshRootCard(this.reg.getSession(row.sessionId)!);
-        this.send('tier reply', this.feishu.replyText(root, `已切换档位：${cmd.tier}`));
-        return;
-      }
       case 'status': {
-        const cur = this.reg.getSession(row.sessionId)!;
-        const eff = cur.state === 'bridge-running' || cur.state === 'archived'
-          ? cur.state : effectiveState(cur, this.now(), this.probes);
-        this.send('status reply', this.feishu.replyText(root,
-          `状态：${eff}\n档位：${cur.tier}\n队列：${this.reg.queueLength(cur.sessionId)} 条\n最近活动：${new Date(cur.lastActivityAt).toLocaleString()}`,
-        ));
+        const r = this.reg.getSession(row!.sessionId)!;
+        this.out(r.sessionId, `状态：${this.statusText(r) || '空闲'}\n队列：${this.reg.queueLength(r.sessionId)} 条\n最近活动：${new Date(r.lastActivityAt).toLocaleString()}`);
         return;
       }
-      case 'stop': {
-        const h = this.handles.get(row.sessionId);
-        if (h) { h.stop(); this.send('stop reply', this.feishu.replyText(root, '🛑 已请求终止当前轮次')); }
-        else this.send('stop reply', this.feishu.replyText(root, '当前没有飞书驱动的轮次'));
-        return;
-      }
+      case 'stop': { this.text(this.stopCurrent()); return; }
       case 'now': {
-        await this.tryDeliver(row.sessionId, true);
+        const started = await this.tryDeliver(row!.sessionId, true);
+        if (!started && this.blocked.get(row!.sessionId) === 'desktop-busy') {
+          this.out(row!.sessionId, '🖥️ 会话正在电脑上运行，/now 不会打断它；跑完后自动投递');
+        }
         return;
       }
       case 'text': {
         this.send(`addReaction(${m.messageId})`, this.feishu.addReaction(m.messageId, 'Get')); // 回执：了解
         if (!cmd.text.trim()) {
           // 纯图片/空内容：post 提取不到文字时不静默丢弃
-          this.send('image-only hint', this.feishu.replyText(root, '🖼️ 只收到图片或空内容——图片暂不支持，请用文字描述（可以图文一起发，我会读文字部分）'));
+          this.text('🖼️ 只收到图片或空内容——图片暂不支持，请用文字描述（可以图文一起发，我会读文字部分）');
           return;
         }
-        this.reg.enqueue(row.sessionId, cmd.text, this.now());
-        const decision = decideDelivery(this.reg.getSession(row.sessionId)!, this.now(), this.probes);
-        if (decision === 'deliver' || (decision === 'queue-local-active' && !this.cfg.queueWhenActive)) {
-          // 默认直投：本地活跃也立即续跑（回电脑先切换会话刷新）
-          const started = await this.tryDeliver(row.sessionId, decision === 'queue-local-active');
-          if (!started && this.reg.queueLength(row.sessionId) > 0) {
-            // 并发已满或会话刚有活动：不能静默排队，用户会以为消息丢了
-            this.send('queue notice', this.feishu.replyText(root, '⏳ 已排队（并发已满或会话刚有活动），空闲后自动投递；/now 可强制投递'));
-          }
+        const newDir = this.reg.getMeta(META_NEW_DIR);
+        if (!row && newDir) { await this.startNewSession(newDir, cmd.text); return; }
+        if (!row) {
+          this.send('menu', this.feishu.sendCard(this.cfg.ownerOpenId, this.buildMenu('先选一个会话，再发消息给它')));
+          return;
         }
-        else if (decision === 'queue-local-active') this.send('queue notice', this.feishu.replyText(root, '🖥️ 会话正在电脑上活跃，已排队（发送 /now 强制投递）'));
-        else if (decision === 'queue-busy') this.send('queue notice', this.feishu.replyText(root, '⏳ 会话忙碌中，已排队'));
-        else this.send('queue notice', this.feishu.replyText(root, '⚪ 会话已归档，不再接收消息'));
+        await this.deliverText(row, cmd.text);
         return;
       }
     }
+  }
+
+  private async deliverText(row: SessionRow, text: string): Promise<void> {
+    const id = row.sessionId;
+    if (row.state === 'archived') this.reg.updateSession(id, { state: 'idle' }); // 用户主动选的旧会话，恢复接收
+    this.reg.enqueue(id, text, this.now());
+    const decision = decideDelivery(this.reg.getSession(id)!, this.now(), this.probes);
+    if (decision === 'deliver' || (decision === 'queue-local-active' && !this.cfg.queueWhenActive)) {
+      // 默认直投：本地活跃也立即续跑
+      const started = await this.tryDeliver(id, decision === 'queue-local-active');
+      if (!started && this.reg.queueLength(id) > 0) {
+        // 并发已满或会话刚有活动：不能静默排队，用户会以为消息丢了
+        this.out(id, this.blocked.get(id) === 'desktop-busy'
+          ? '🖥️ 这个会话正在电脑上运行，已排队，等它跑完自动投递'
+          : '⏳ 已排队（并发已满或会话刚有活动），空闲后自动投递；/now 可强制投递');
+      }
+    }
+    else if (decision === 'queue-local-active') this.out(id, '🖥️ 会话正在电脑上活跃，已排队（发送 /now 强制投递）');
+    else this.out(id, '⏳ 会话忙碌中，已排队');
+  }
+
+  // 飞书上新开会话：指定 id 让 claude 用它建会话，之后与其他会话一样续跑
+  private async startNewSession(dir: string, text: string): Promise<void> {
+    const id = randomUUID();
+    const transcriptPath = path.join(transcriptDirFor(this.cfg.projectsDir, dir), `${id}.jsonl`);
+    this.reg.upsertSession({ sessionId: id, projectDir: dir, transcriptPath, now: this.now() });
+    this.reg.updateSession(id, { title: oneLine(text), state: 'idle' });
+    this.reg.setMeta(META_CURRENT, id);
+    this.reg.setMeta(META_NEW_DIR, null);
+    this.fresh.add(id);
+    this.reg.enqueue(id, text, this.now());
+    this.out(id, '🆕 已新开会话，之后直接发消息即可继续');
+    await this.tryDeliver(id, true);
   }
 
   async handleCardAction(a: CardAction): Promise<void> {
     await this.settled();
     if (a.openId !== this.cfg.ownerOpenId) return;
     const v = a.value ?? {};
-    if (v.action === 'tier' && v.sessionId && v.tier) {
-      this.reg.updateSession(v.sessionId, { tier: v.tier as SessionRow['tier'] });
-      const row = this.reg.getSession(v.sessionId);
-      if (row) this.refreshRootCard(row);
-      return;
-    }
-    if (v.action === 'choice' && v.requestId && v.label) {
-      // 点选选项：以带消息的 deny 把选择传回 agent（headless 下无法真正填充交互式问答）
-      const applied = this.resolvePermission(v.requestId, {
-        behavior: 'deny',
-        message: `用户已在飞书上选择：「${v.label}」。请按该选择继续执行，不要重复询问。`,
-      });
-      if (applied) this.send('choice card update', this.feishu.updateCard(a.messageId, resolvedCard({ title: `✅ 已选择：${v.label}`, ok: true })));
-      else this.expireStaleCard(v.requestId, a.messageId);
-      return;
-    }
-    if (v.action === 'permission' && v.requestId) {
-      let applied = false; let title = '';
-      if (v.decision === 'allow') {
-        applied = this.resolvePermission(v.requestId, { behavior: 'allow' });
-        title = '✅ 已允许';
-      } else if (v.decision === 'deny-explain') {
-        applied = this.resolvePermission(v.requestId, { behavior: 'deny', message: '用户拒绝，请等待其在线程中的补充说明后再继续' });
-        title = '✏️ 已拒绝（可在线程补充说明）';
-      } else {
-        applied = this.resolvePermission(v.requestId, { behavior: 'deny', message: '用户拒绝' });
-        title = '⛔ 已拒绝';
+    const update = (card: object) => this.send(`card ${v.action}`, this.feishu.updateCard(a.messageId, card));
+    switch (v.action) {
+      case 'menu': update(this.buildMenu()); return;
+      case 'list': update(this.buildList('recent', Number(v.page) || 0)); return;
+      case 'pinned': update(this.buildList('pinned', 0)); return;
+      case 'switch': {
+        if (!v.sessionId) return;
+        update(this.switchTo(v.sessionId));
+        return;
       }
-      if (applied) this.send('permission card update', this.feishu.updateCard(a.messageId, resolvedCard({ title, ok: v.decision === 'allow' })));
-      else this.expireStaleCard(v.requestId, a.messageId);
+      case 'watch':
+      case 'unwatch': {
+        if (!v.sessionId) return;
+        if (v.action === 'watch') {
+          if (!this.ensureRegistered(v.sessionId)) return;
+          this.syncOffset(v.sessionId);
+          this.setWatching([...this.watching(), v.sessionId]);
+        } else {
+          this.setWatching(this.watching().filter(x => x !== v.sessionId));
+        }
+        const kind = v.kind === 'pinned' ? 'pinned' : 'recent';
+        update(this.buildList(kind, Number(v.page) || 0));
+        return;
+      }
+      case 'new': update(projectPickCard(this.recentDirs())); return;
+      case 'newdir': {
+        if (!v.dir) return;
+        this.reg.setMeta(META_NEW_DIR, v.dir);
+        this.reg.setMeta(META_CURRENT, null);
+        update(noticeCard('🆕 新会话', `目录：\`${v.dir}\`\n\n现在发的下一条消息就是新会话的开场`));
+        return;
+      }
+      case 'stop': update(noticeCard('⏹ 停止', this.stopCurrent())); return;
+      case 'release': update(noticeCard('↩️ 交还电脑', this.release())); return;
+      case 'choice': {
+        if (!v.requestId || !v.label) return;
+        // 点选选项：以带消息的 deny 把选择传回 agent（headless 下无法真正填充交互式问答）
+        const applied = this.resolvePermission(v.requestId, {
+          behavior: 'deny',
+          message: `用户已在飞书上选择：「${v.label}」。请按该选择继续执行，不要重复询问。`,
+        });
+        if (applied) update(resolvedCard({ title: `✅ 已选择：${v.label}`, ok: true }));
+        else this.expireStaleCard(v.requestId, a.messageId);
+        return;
+      }
+      case 'permission': {
+        if (!v.requestId) return;
+        let applied = false; let title = '';
+        if (v.decision === 'allow') {
+          applied = this.resolvePermission(v.requestId, { behavior: 'allow' });
+          title = '✅ 已允许';
+        } else if (v.decision === 'deny-explain') {
+          applied = this.resolvePermission(v.requestId, { behavior: 'deny', message: '用户拒绝，请等待其补充说明后再继续' });
+          title = '✏️ 已拒绝（可直接发消息补充说明）';
+        } else {
+          applied = this.resolvePermission(v.requestId, { behavior: 'deny', message: '用户拒绝' });
+          title = '⛔ 已拒绝';
+        }
+        if (applied) update(resolvedCard({ title, ok: v.decision === 'allow' }));
+        else this.expireStaleCard(v.requestId, a.messageId);
+        return;
+      }
     }
   }
 
@@ -359,37 +474,85 @@ export class BridgeDaemon {
     this.send('stale card update', this.feishu.updateCard(messageId, resolvedCard({ title: '⚠️ 该请求已失效（daemon 已重启），请让 agent 重新发起', ok: false })));
   }
 
-  handleTranscriptChange(p: { sessionId: string; transcriptPath: string }): void {
-    const row = this.reg.getSession(p.sessionId);
-    if (!row) return;
-    if ((!row.rootMessageId || isBadTitle(row.title)) && row.state !== 'archived') {
-      // 懒发卡片 / 补占位标题：第一次真实活动时处理
-      this.registerSession(p.sessionId, row.transcriptPath, row.projectDir);
+  private switchTo(id: string): object {
+    if (!this.ensureRegistered(id)) return noticeCard('⚠️ 切换失败', '找不到这个会话的转录文件');
+    const prev = this.currentId();
+    this.reg.setMeta(META_CURRENT, id);
+    this.reg.setMeta(META_NEW_DIR, null);
+    const row = this.reg.getSession(id)!;
+    if (row.state === 'archived') this.reg.updateSession(id, { state: 'idle' });
+    if (!this.watching().includes(id)) this.syncOffset(id);
+    const lines = [`**${this.label(id)}**`, this.statusText(row) || '空闲，直接发消息即可继续'];
+    const turns = readTailTurns(row.transcriptPath).filter(t => !(t.type === 'user' && isSyntheticText(t.text)));
+    const lastUser = [...turns].reverse().find(t => t.type === 'user');
+    const lastAsst = [...turns].reverse().find(t => t.type === 'assistant');
+    if (lastUser || lastAsst) {
+      lines.push('---', '**最近一轮**');
+      if (lastUser) lines.push(`🧑 ${truncate(lastUser.text, 300)}`);
+      if (lastAsst) lines.push(truncate(lastAsst.text, 1200));
     }
-    const wasIdle = row.state !== 'bridge-running' && row.state !== 'archived'
-      && effectiveState(row, this.now(), this.probes) === 'idle';
-    this.reg.updateSession(p.sessionId, { lastActivityAt: this.now() });
-    if (row.state === 'bridge-running') return;
-    if (wasIdle) this.refreshRootCard(this.reg.getSession(p.sessionId)!);
+    const hint = prev && prev !== id ? this.refreshHint(prev) : null;
+    if (hint) lines.push('---', hint);
+    return noticeCard('▶️ 已切换会话', lines.join('\n\n'));
+  }
+
+  // 交还电脑：不再把飞书消息发给它，并提示回电脑如何刷新界面
+  private release(): string {
+    const cur = this.currentId();
+    if (!cur) return '当前没有选中的会话';
+    this.reg.setMeta(META_CURRENT, null);
+    this.setWatching(this.watching().filter(x => x !== cur));
+    const hint = this.refreshHint(cur);
+    return `已交还：${this.label(cur)}\n\n${hint ?? '回电脑直接继续即可'}`;
+  }
+
+  private stopCurrent(): string {
+    const cur = this.currentId();
+    const h = cur ? this.handles.get(cur) : undefined;
+    if (!h) return '当前会话没有飞书驱动的轮次';
+    h.stop();
+    return '🛑 已请求终止当前轮次';
+  }
+
+  // 桌面会话最后一次用户输入来自飞书时，回电脑需要刷新界面才看得到
+  private refreshHint(id: string): string | null {
+    const title = this.desktop.desktopTitle(id);
+    const row = this.reg.getSession(id);
+    if (!title || !row) return null;
+    if (this.desktop.lastUserEntrypoint(row.transcriptPath) === DESKTOP_ENTRYPOINT) return null;
+    return `💡 回电脑后，在桌面任意另一个会话里执行 \`/refresh-session ${title}\`，界面上就能看到飞书这几轮；`
+      + '不刷新直接在原会话发消息也能接上（记忆已同步，只是界面不显示）';
+  }
+
+  // 列表里的会话可能还没登记（很久没活动），切换/关注前补登记
+  private ensureRegistered(id: string): boolean {
+    if (this.reg.getSession(id)) return true;
+    const f = this.scanTranscripts().find(x => x.sessionId === id);
+    if (!f) return false;
+    const projectDir = extractCwd(f.transcriptPath) ?? path.dirname(f.transcriptPath);
+    this.reg.upsertSession({ sessionId: id, projectDir, transcriptPath: f.transcriptPath, now: f.mtimeMs });
+    this.reg.updateSession(id, { title: this.extractTitle(f.transcriptPath) ?? PLACEHOLDER_TITLE, state: 'idle' });
+    return true;
   }
 
   async handlePermissionRequest(req: { sessionId: string; toolName: string; input: unknown }): Promise<PermissionDecision> {
     await this.settled();
     const row = this.reg.getSession(req.sessionId);
-    if (!row?.rootMessageId) return { behavior: 'deny', message: 'unknown session' };
+    if (!row) return { behavior: 'deny', message: 'unknown session' };
     const requestId = `r${this.bootId}_${++this.permSeq}`;
     this.handles.get(req.sessionId)?.pauseTimeout();
     this.log(`permission ${req.sessionId.slice(0, 8)}: ${req.toolName} -> ${requestId}`);
+    const label = this.label(req.sessionId);
 
     // AskUserQuestion：选项渲染成按钮卡片，点选即回答；其余走通用审批卡片
     const q = req.toolName === 'AskUserQuestion' ? (req.input as any)?.questions?.[0] : null;
     const card = q?.question && Array.isArray(q.options) && q.options.length
       ? choiceCard({
-          requestId, sessionId: req.sessionId, question: q.question,
+          requestId, sessionId: req.sessionId, question: q.question, label,
           options: q.options.map((o: any) => ({ label: String(o.label), description: o.description ? String(o.description) : undefined })),
         })
       : decisionCard({
-          requestId, toolName: req.toolName, sessionId: req.sessionId,
+          requestId, toolName: req.toolName, sessionId: req.sessionId, label,
           inputPreview: typeof req.input === 'string' ? req.input : JSON.stringify(req.input ?? {}, null, 0),
         });
     return new Promise<PermissionDecision>(resolve => {
@@ -401,7 +564,7 @@ export class BridgeDaemon {
       }, PERMISSION_TIMEOUT_MS);
       timer.unref?.();
       this.pendingPerms.set(requestId, { resolve, sessionId: req.sessionId, timer });
-      this.send('permission card', this.feishu.replyCard(row.rootMessageId!, card)
+      this.send('permission card', this.feishu.sendCard(this.cfg.ownerOpenId, card)
         .then(({ messageId }) => { const p = this.pendingPerms.get(requestId); if (p) p.cardMessageId = messageId; }));
     });
   }
@@ -420,14 +583,48 @@ export class BridgeDaemon {
 
   // 返回是否真正启动了一轮投递（false 表示消息仍留在队列里）
   async tryDeliver(sessionId: string, force = false): Promise<boolean> {
-    const row = this.reg.getSession(sessionId);
+    if (this.starting.has(sessionId)) return false;
+    this.starting.add(sessionId);
+    try {
+      return await this.doDeliver(sessionId, force);
+    } finally {
+      this.starting.delete(sessionId);
+    }
+  }
+
+  private async doDeliver(sessionId: string, force: boolean): Promise<boolean> {
+    let row = this.reg.getSession(sessionId);
     if (!row || row.state === 'archived') return false;
     if (this.handles.has(sessionId)) return false;
     if (this.handles.size >= this.cfg.maxConcurrent) return false;
-    if (!force && !finalCheck(row, this.now(), this.probes)) return false;
+    if (this.reg.queueLength(sessionId) === 0) return false;
+
+    // 桌面会话：续跑前停掉空闲的常驻进程（它内存里是旧历史，之后再说话会分叉）；
+    // 桌面上正在跑则不动，稍后重试（/now 也不打断桌面上的运行）
+    const prep = await prepareForHeadless(sessionId, this.desktop);
+    if (prep.kind === 'desktop-busy') {
+      this.blocked.set(sessionId, 'desktop-busy');
+      this.scheduleRetry(sessionId);
+      return false;
+    }
+    this.blocked.delete(sessionId);
+    if (prep.kind === 'killed') {
+      this.log(`deliver ${sessionId.slice(0, 8)}: 已停掉桌面空闲进程 ${prep.pids.join(',')}`);
+    }
+    // 等待桌面进程退出期间状态可能变化，重新确认
+    row = this.reg.getSession(sessionId);
+    if (!row || row.state === 'archived' || this.handles.size >= this.cfg.maxConcurrent) return false;
+    // 刚停掉的桌面进程退出时会往转录补写一行（cost-state），会骗过「最近 5 秒无写入」检查；
+    // 停掉的正是本地唯一持有者，可以直接续跑
+    if (!force && prep.kind !== 'killed' && !finalCheck(row, this.now(), this.probes)) {
+      this.scheduleRetry(sessionId); // 不能让消息静默躺在队列里
+      return false;
+    }
     const prompt = this.reg.dequeueAllMerged(sessionId);
     if (!prompt) return false;
-    this.log(`deliver ${sessionId.slice(0, 8)}: force=${force} prompt="${prompt.slice(0, 60)}"`);
+    const isNew = this.fresh.has(sessionId) && !fs.existsSync(row.transcriptPath);
+    this.fresh.delete(sessionId);
+    this.log(`deliver ${sessionId.slice(0, 8)}: force=${force} new=${isNew} prompt="${prompt.slice(0, 60)}"`);
 
     // 自愈：watcher/恢复路径注册的会话 projectDir 是转录存储目录，resume 需要真实项目目录
     let projectDir = row.projectDir;
@@ -441,53 +638,63 @@ export class BridgeDaemon {
     }
 
     this.reg.updateSession(sessionId, { state: 'bridge-running' });
-    this.refreshRootCard(this.reg.getSession(sessionId)!);
-    const root = row.rootMessageId!;
-    const tier = () => this.reg.getSession(sessionId)?.tier ?? 'normal';
     let lastStreamed = ''; // 已流式推送的最后一段正文，避免 result 重复推同样内容
 
     const handle = this.runFn(
-      { sessionId, projectDir },
+      { sessionId, projectDir, isNew },
       prompt,
       {
         onAssistantText: t => {
-          if (tier() !== 'quiet') {
-            lastStreamed = t;
-            this.send('stream push', this.feishu.replyMd(root, truncate(t)));
-          }
-        },
-        onToolActivity: d => {
-          if (tier() === 'verbose') this.send('tool activity push', this.feishu.replyText(root, `🔧 ${d}`));
+          lastStreamed = t;
+          this.out(sessionId, truncate(t));
         },
         onResult: r => {
           this.log(`result ${sessionId.slice(0, 8)}: ok=${r.ok} len=${r.text.length}`);
           if (r.ok && r.text && r.text === lastStreamed) return; // 正文刚推过，不重复
           const text = r.text || (r.ok ? '完成（无文字输出）' : '执行失败且无输出，常见原因：会话无法从项目目录恢复');
-          this.send('result push', this.feishu.replyMd(root, truncate(`${r.ok ? '✅' : '⚠️'} ${text}`)));
+          this.out(sessionId, truncate(`${r.ok ? '✅' : '⚠️'} ${text}`));
         },
         onError: e => {
           this.log(`error ${sessionId.slice(0, 8)}: ${e.slice(0, 300)}`);
           const [summary, ...rest] = e.split('\n');
-          this.send('error card', this.feishu.replyCard(root, errorCard({ summary, stderrTail: rest.join('\n') })));
+          this.send('error card', this.feishu.sendCard(this.cfg.ownerOpenId,
+            errorCard({ summary: `${this.label(sessionId)}\n${summary}`, stderrTail: rest.join('\n') })));
         },
       },
       { claudeBin: this.cfg.claudeBin, bridgePort: this.cfg.port, mcpEntry: this.mcpEntry, permissionMode: this.cfg.permissionMode },
     );
     this.handles.set(sessionId, handle);
+    // 续跑期间桌面可能把进程拉回来（用户点开了会话），空闲就再停掉，免得它加载写了一半的历史
+    const respawnTimer = setInterval(() => {
+      const pids = suppressRespawn(sessionId, this.desktop);
+      if (pids.length) this.log(`run ${sessionId.slice(0, 8)}: 桌面重新拉起进程，已再次停掉 ${pids.join(',')}`);
+    }, RESPAWN_CHECK_MS);
+    respawnTimer.unref?.();
     void handle.done.then(() => {
+      clearInterval(respawnTimer);
       this.handles.delete(sessionId);
       const cur = this.reg.getSession(sessionId);
       if (cur && cur.state === 'bridge-running') {
-        // 飞书驱动的轮次写过转录，消费掉偏移避免 Stop 逻辑重复推送
+        // 飞书驱动的轮次已经实时推过，消费掉偏移避免本地进展推送重复
         let readOffset = cur.readOffset;
-        try { readOffset = readIncremental(cur.transcriptPath, cur.readOffset).newOffset; } catch {}
+        try { readOffset = fs.statSync(cur.transcriptPath).size; } catch {}
         this.reg.updateSession(sessionId, { state: 'idle', lastActivityAt: this.now(), readOffset });
-        this.refreshRootCard(this.reg.getSession(sessionId)!);
       }
       void this.tryDeliver(sessionId);
       this.drainQueued(); // 并发释放了，补投其他会话积压的消息
     });
     return true;
+  }
+
+  // 桌面上正在跑的会话没有事件会唤醒投递（未装 hooks 时尤其如此），定时重试直到投出或队列清空
+  private scheduleRetry(sessionId: string): void {
+    if (this.retryTimers.has(sessionId)) return;
+    const t = setTimeout(() => {
+      this.retryTimers.delete(sessionId);
+      if (this.reg.queueLength(sessionId) > 0) void this.tryDeliver(sessionId);
+    }, DESKTOP_BUSY_RETRY_MS);
+    t.unref?.();
+    this.retryTimers.set(sessionId, t);
   }
 
   // 满载期间排队的消息不会自己醒来：每当有并发释放就按先来先服务补投
@@ -501,33 +708,148 @@ export class BridgeDaemon {
   // ---- 维护 ----
 
   sweep(): void {
+    const keep = new Set([this.currentId(), ...this.watching()]);
     for (const s of this.reg.listSessions(['local-active', 'idle'])) {
-      if (this.now() - s.lastActivityAt > ARCHIVE_AFTER_MS) {
+      if (!keep.has(s.sessionId) && this.now() - s.lastActivityAt > ARCHIVE_AFTER_MS) {
         this.reg.updateSession(s.sessionId, { state: 'archived' });
-        this.refreshRootCard(this.reg.getSession(s.sessionId)!);
       }
     }
   }
 
-  // ---- 内部 ----
+  // ---- 卡片与展示 ----
+
+  private buildMenu(prefix?: string): object {
+    const cur = this.currentId();
+    const row = cur ? this.reg.getSession(cur) : undefined;
+    const card = menuCard({
+      current: row ? { label: this.label(row.sessionId), status: this.statusText(row) || '空闲' } : null,
+      pendingNewDir: this.reg.getMeta(META_NEW_DIR),
+      watching: this.watching().filter(id => id !== cur).map(id => this.label(id)),
+    }) as any;
+    if (prefix) card.elements.unshift({ tag: 'markdown', content: `**${prefix}**` });
+    return card;
+  }
+
+  private buildList(kind: 'recent' | 'pinned', page: number): object {
+    const files = this.scanTranscripts();
+    const byId = new Map(files.map(f => [f.sessionId, f]));
+    let pool: TranscriptFile[];
+    if (kind === 'pinned') {
+      pool = this.desktop.pinnedSessionIds().map(id => byId.get(id)).filter((f): f is TranscriptFile => !!f);
+    } else {
+      // 没有任何真实对话的空白会话（新建/切换 tab 产生）不列出
+      pool = files.slice(0, RECENT_MAX).filter(f => this.titleOf(f) != null);
+    }
+    const start = kind === 'recent' ? page * PAGE_SIZE : 0;
+    const slice = kind === 'recent' ? pool.slice(start, start + PAGE_SIZE) : pool;
+    const cur = this.currentId();
+    const watching = new Set(this.watching());
+    const items: SessionItem[] = slice.map(f => {
+      const row = this.reg.getSession(f.sessionId);
+      return {
+        sessionId: f.sessionId,
+        label: this.labelFor(f.sessionId, row, f),
+        ago: ago(this.now() - f.mtimeMs),
+        status: row ? this.statusText(row) : this.procStatus(f.sessionId),
+        isCurrent: f.sessionId === cur,
+        watched: watching.has(f.sessionId),
+      };
+    });
+    return sessionListCard({ kind, items, page: kind === 'recent' ? page : 0, hasMore: kind === 'recent' && pool.length > start + PAGE_SIZE });
+  }
+
+  // 最近会话里出现过的真实项目目录（新会话选目录用）
+  private recentDirs(): string[] {
+    const dirs: string[] = [];
+    for (const f of this.scanTranscripts().slice(0, RECENT_MAX)) {
+      const row = this.reg.getSession(f.sessionId);
+      const cwd = row && row.projectDir !== path.dirname(row.transcriptPath) ? row.projectDir : extractCwd(f.transcriptPath);
+      if (cwd && !dirs.includes(cwd) && fs.existsSync(cwd)) dirs.push(cwd);
+      if (dirs.length >= 10) break;
+    }
+    return dirs;
+  }
+
+  // 所有会话转录（只看项目目录下一层，子代理转录在更深的目录里），按修改时间倒序
+  private scanTranscripts(): TranscriptFile[] {
+    const out: TranscriptFile[] = [];
+    let projs: string[] = [];
+    try { projs = fs.readdirSync(this.cfg.projectsDir); } catch { return out; }
+    for (const p of projs) {
+      const abs = path.join(this.cfg.projectsDir, p);
+      let names: string[] = [];
+      try { names = fs.readdirSync(abs); } catch { continue; }
+      for (const n of names) {
+        if (!n.endsWith('.jsonl')) continue;
+        const tp = path.join(abs, n);
+        try { out.push({ sessionId: n.slice(0, -6), transcriptPath: tp, mtimeMs: fs.statSync(tp).mtimeMs }); } catch { /* 刚删 */ }
+      }
+    }
+    return out.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  }
+
+  private deskIndex(): Map<string, string> {
+    if (!this.deskCache || this.now() - this.deskCache.at > DESK_INDEX_TTL_MS) {
+      this.deskCache = { at: this.now(), index: this.desktop.desktopIndex() };
+    }
+    return this.deskCache.index;
+  }
+
+  // 标题优先级：桌面 App 标题 > 已登记标题 > 转录摘要 / 首条提问；都没有说明是空白会话
+  private titleOf(f: TranscriptFile): string | null {
+    const desk = this.deskIndex().get(f.sessionId);
+    if (desk) return desk;
+    const row = this.reg.getSession(f.sessionId);
+    if (row && !isBadTitle(row.title)) return row.title;
+    return this.extractTitle(f.transcriptPath);
+  }
+
+  private labelFor(id: string, row?: SessionRow, f?: TranscriptFile): string {
+    const title = this.deskIndex().get(id)
+      ?? (row && !isBadTitle(row.title) ? row.title : null)
+      ?? (f ? this.titleOf(f) : null)
+      ?? PLACEHOLDER_TITLE;
+    let proj = '';
+    if (row && row.projectDir !== path.dirname(row.transcriptPath)) proj = path.basename(row.projectDir);
+    else {
+      const tp = row?.transcriptPath ?? f?.transcriptPath;
+      const cwd = tp ? extractCwd(tp) : null;
+      proj = cwd ? path.basename(cwd) : (tp ? path.basename(path.dirname(tp)).split('-').filter(Boolean).pop() ?? '' : '');
+    }
+    return proj ? `[${proj}] ${oneLine(title, 40)}` : oneLine(title, 40);
+  }
+
+  private label(id: string): string {
+    return this.labelFor(id, this.reg.getSession(id));
+  }
+
+  private statusText(row: SessionRow): string {
+    if (this.handles.has(row.sessionId) || row.state === 'bridge-running') return '⚙️ 飞书运行中';
+    const q = this.reg.queueLength(row.sessionId);
+    const s = this.procStatus(row.sessionId);
+    return [s, q ? `📥 排队 ${q} 条` : ''].filter(Boolean).join(' · ');
+  }
+
+  private procStatus(id: string): string {
+    const procs = this.desktop.findProcs(id);
+    if (!procs.length) return '';
+    if (procs.some(p => p.status && p.status !== 'idle')) return '🖥️ 电脑上运行中';
+    return '🟢 电脑上已打开';
+  }
+
+  // ---- 发送 ----
 
   // 尽力而为的飞书发送统一走这里：失败记日志，不静默吞掉
   private send(label: string, p: Promise<unknown>): void {
     void p.catch(e => this.log(`${label} failed: ${(e as Error)?.message ?? e}`));
   }
 
-  private buildRootCard(row: SessionRow): object {
-    const state = row.state === 'bridge-running' || row.state === 'archived'
-      ? row.state : effectiveState(row, this.now(), this.probes);
-    const base = path.basename(row.projectDir);
-    const projectName = base.includes('-') ? base.split('-').filter(Boolean).pop()! : base;
-    return rootCard({
-      title: row.title ?? '新会话', projectName, state, tier: row.tier, sessionId: row.sessionId,
-    });
+  private text(t: string): void {
+    this.send('text', this.feishu.sendText(this.cfg.ownerOpenId, t));
   }
 
-  private refreshRootCard(row: SessionRow): void {
-    if (!row.rootMessageId) return;
-    this.send('root card refresh', this.feishu.updateCard(row.rootMessageId, this.buildRootCard(row)));
+  // 会话相关的输出：顶部灰色标出是哪个会话，单聊里多个会话的消息才分得清
+  private out(sessionId: string, md: string): void {
+    this.send('out', this.feishu.sendMd(this.cfg.ownerOpenId, `<font color='grey'>${this.label(sessionId)}</font>\n${md}`));
   }
 }

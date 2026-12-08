@@ -1,16 +1,15 @@
 import Database from 'better-sqlite3';
-import type { SessionRow, SessionState, Tier } from './types.js';
+import type { SessionRow, SessionState } from './types.js';
 
 const toRow = (r: any): SessionRow => ({
   sessionId: r.session_id, projectDir: r.project_dir, transcriptPath: r.transcript_path,
-  rootMessageId: r.root_message_id, threadId: r.thread_id, state: r.state as SessionState,
-  tier: r.tier as Tier, lastActivityAt: r.last_activity_at, pid: r.pid,
+  state: r.state as SessionState, lastActivityAt: r.last_activity_at, pid: r.pid,
   readOffset: r.read_offset, title: r.title,
 });
 
 const COLS: Record<keyof SessionRow, string> = {
   sessionId: 'session_id', projectDir: 'project_dir', transcriptPath: 'transcript_path',
-  rootMessageId: 'root_message_id', threadId: 'thread_id', state: 'state', tier: 'tier',
+  state: 'state',
   lastActivityAt: 'last_activity_at', pid: 'pid', readOffset: 'read_offset', title: 'title',
 };
 
@@ -22,30 +21,37 @@ export class Registry {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
         session_id TEXT PRIMARY KEY, project_dir TEXT NOT NULL, transcript_path TEXT NOT NULL,
-        root_message_id TEXT, thread_id TEXT, state TEXT NOT NULL DEFAULT 'local-active',
-        tier TEXT NOT NULL DEFAULT 'normal', last_activity_at INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'local-active', last_activity_at INTEGER NOT NULL,
         pid INTEGER, read_offset INTEGER NOT NULL DEFAULT 0, title TEXT);
       CREATE TABLE IF NOT EXISTS queue (
         id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
         text TEXT NOT NULL, created_at INTEGER NOT NULL);
+      -- 老库里还留着 root_message_id / thread_id / tier 列（线程模式与推送档位已移除），代码不再读写
+      CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
     `);
   }
 
-  upsertSession(p: { sessionId: string; projectDir: string; transcriptPath: string; tier?: Tier; now: number }): SessionRow {
+  // 全局键值（如单聊里的「当前会话」），重启后保留
+  getMeta(key: string): string | null {
+    const r = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as any;
+    return r?.value ?? null;
+  }
+
+  setMeta(key: string, value: string | null): void {
+    if (value == null) this.db.prepare('DELETE FROM meta WHERE key = ?').run(key);
+    else this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+  }
+
+  upsertSession(p: { sessionId: string; projectDir: string; transcriptPath: string; now: number }): SessionRow {
     const existing = this.getSession(p.sessionId);
     if (existing) return existing;
-    this.db.prepare(`INSERT INTO sessions (session_id, project_dir, transcript_path, tier, last_activity_at)
-      VALUES (?, ?, ?, ?, ?)`).run(p.sessionId, p.projectDir, p.transcriptPath, p.tier ?? 'normal', p.now);
+    this.db.prepare(`INSERT INTO sessions (session_id, project_dir, transcript_path, last_activity_at)
+      VALUES (?, ?, ?, ?)`).run(p.sessionId, p.projectDir, p.transcriptPath, p.now);
     return this.getSession(p.sessionId)!;
   }
 
   getSession(id: string): SessionRow | undefined {
     const r = this.db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(id);
-    return r ? toRow(r) : undefined;
-  }
-
-  getByThread(id: string): SessionRow | undefined {
-    const r = this.db.prepare('SELECT * FROM sessions WHERE root_message_id = ? OR thread_id = ?').get(id, id);
     return r ? toRow(r) : undefined;
   }
 

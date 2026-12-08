@@ -1,35 +1,23 @@
 import type { CardAction, FeishuPort, IncomingMessage } from '../../src/feishu/port.js';
 
 export class FakeFeishu implements FeishuPort {
-  sent: Array<{ kind: 'root' | 'update' | 'replyText' | 'replyMd' | 'replyCard'; target: string; content: object | string; id?: string }> = [];
+  sent: Array<{ kind: 'card' | 'text' | 'md' | 'update'; target: string; content: any; id?: string }> = [];
   private msgHandlers: Array<(m: IncomingMessage) => void> = [];
   private actionHandlers: Array<(a: CardAction) => void> = [];
   reactions: Array<{ messageId: string; emoji: string }> = [];
   private seq = 0;
 
   async start() {}
-  async sendRootCard(openId: string, card: object) {
+  private push(kind: 'card' | 'text' | 'md', target: string, content: any) {
     const id = `om_${++this.seq}`;
-    this.sent.push({ kind: 'root', target: openId, content: card, id });
+    this.sent.push({ kind, target, content, id });
     return { messageId: id };
   }
+  async sendCard(openId: string, card: object) { return this.push('card', openId, card); }
+  async sendText(openId: string, text: string) { return this.push('text', openId, text); }
+  async sendMd(openId: string, md: string) { return this.push('md', openId, md); }
   async updateCard(messageId: string, card: object) {
     this.sent.push({ kind: 'update', target: messageId, content: card });
-  }
-  async replyText(root: string, text: string) {
-    const id = `om_${++this.seq}`;
-    this.sent.push({ kind: 'replyText', target: root, content: text, id });
-    return { messageId: id };
-  }
-  async replyMd(root: string, md: string) {
-    const id = `om_${++this.seq}`;
-    this.sent.push({ kind: 'replyMd', target: root, content: md, id });
-    return { messageId: id };
-  }
-  async replyCard(root: string, card: object) {
-    const id = `om_${++this.seq}`;
-    this.sent.push({ kind: 'replyCard', target: root, content: card, id });
-    return { messageId: id };
   }
   async addReaction(messageId: string, emoji: string) {
     this.reactions.push({ messageId, emoji });
@@ -38,4 +26,6 @@ export class FakeFeishu implements FeishuPort {
   onCardAction(h: (a: CardAction) => void) { this.actionHandlers.push(h); }
   emitMessage(m: IncomingMessage) { this.msgHandlers.forEach(h => h(m)); }
   emitCardAction(a: CardAction) { this.actionHandlers.forEach(h => h(a)); }
+  /** 所有发出内容拼成字符串，方便断言 */
+  dump(): string { return this.sent.map(s => typeof s.content === 'string' ? s.content : JSON.stringify(s.content)).join('\n'); }
 }

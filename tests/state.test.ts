@@ -3,8 +3,8 @@ import type { SessionRow } from '../src/types.js';
 import { decideDelivery, effectiveState, finalCheck, IDLE_AFTER_UNKNOWN_PID_MS } from '../src/state.js';
 
 const base: SessionRow = {
-  sessionId: 's', projectDir: '/p', transcriptPath: '/t.jsonl', rootMessageId: null,
-  threadId: null, state: 'local-active', tier: 'normal', lastActivityAt: 0,
+  sessionId: 's', projectDir: '/p', transcriptPath: '/t.jsonl', 
+  state: 'local-active', lastActivityAt: 0,
   pid: null, readOffset: 0, title: null,
 };
 const probes = (alive: boolean, mtime: number | null) => ({

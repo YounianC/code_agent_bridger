@@ -90,3 +90,25 @@ export function readIncremental(filePath: string, fromOffset: number) {
   const { turns, badLines } = parseLines(complete);
   return { turns, newOffset: fromOffset + lastNl + 1, badLines };
 }
+
+// 首条真实用户提问（标题兜底用），只读文件头
+export function extractFirstUserText(filePath: string, isSynthetic: (t: string) => boolean): string | null {
+  try {
+    const { turns } = parseLines(headLines(filePath).slice(0, -1).join('\n'));
+    return turns.find(t => t.type === 'user' && !isSynthetic(t.text))?.text ?? null;
+  } catch { return null; }
+}
+
+// 读文件尾部的对话轮次（切换会话时给个最近上下文快照），不整文件读
+export function readTailTurns(filePath: string, bytes = 262_144): TranscriptTurn[] {
+  try {
+    const size = fs.statSync(filePath).size;
+    const len = Math.min(size, bytes);
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(len);
+    try { fs.readSync(fd, buf, 0, len, size - len); } finally { fs.closeSync(fd); }
+    let text = buf.toString('utf8');
+    if (len < size) text = text.slice(text.indexOf('\n') + 1); // 丢掉被截断的首行
+    return parseLines(text).turns;
+  } catch { return []; }
+}

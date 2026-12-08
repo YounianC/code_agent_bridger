@@ -1,9 +1,7 @@
 import { expect, test } from 'vitest';
 import { parseIncoming } from '../src/feishu/commands.js';
 
-test('parses tier and control commands', () => {
-  expect(parseIncoming('/quiet')).toEqual({ kind: 'tier', tier: 'quiet' });
-  expect(parseIncoming(' /verbose ')).toEqual({ kind: 'tier', tier: 'verbose' });
+test('parses control commands', () => {
   expect(parseIncoming('/status')).toEqual({ kind: 'status' });
   expect(parseIncoming('/stop')).toEqual({ kind: 'stop' });
   expect(parseIncoming('/now')).toEqual({ kind: 'now' });
@@ -12,4 +10,11 @@ test('parses tier and control commands', () => {
 test('plain text and unknown slash fall through to text', () => {
   expect(parseIncoming('继续，把测试跑通')).toEqual({ kind: 'text', text: '继续，把测试跑通' });
   expect(parseIncoming('/unknown foo')).toEqual({ kind: 'text', text: '/unknown foo' });
+  expect(parseIncoming('/quiet')).toEqual({ kind: 'text', text: '/quiet' }); // 档位命令已移除
+});
+
+test('menu and release keywords', () => {
+  for (const t of ['菜单', '/m', '/menu', 'Menu']) expect(parseIncoming(t)).toEqual({ kind: 'menu' });
+  for (const t of ['交还', '/back', '/release', '交还电脑']) expect(parseIncoming(t)).toEqual({ kind: 'release' });
+  expect(parseIncoming('菜单怎么改')).toEqual({ kind: 'text', text: '菜单怎么改' });
 });
