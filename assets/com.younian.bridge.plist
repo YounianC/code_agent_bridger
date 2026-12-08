@@ -9,8 +9,17 @@
     <string>REPLACE_WITH_ABS_PATH/dist/cli.js</string>
     <string>start</string>
   </array>
+  <key>WorkingDirectory</key><string>REPLACE_WITH_ABS_PATH</string>
+  <!-- launchd 的 PATH 很短，claude 要能找到：填 `dirname $(which claude)` 加系统目录 -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>REPLACE_WITH_CLAUDE_BIN_DIR:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <!-- daemon 自己写 ~/.bridge/bridge.log，stdout 丢弃即可 -->
+  <key>StandardOutPath</key><string>/dev/null</string>
   <key>StandardErrorPath</key><string>/tmp/bridge.err.log</string>
 </dict>
 </plist>
