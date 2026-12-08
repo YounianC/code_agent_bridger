@@ -2,12 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+export type PermissionMode = 'auto' | 'manual' | 'acceptEdits' | 'dontAsk' | 'bypassPermissions';
+
 export interface BridgeConfig {
   appId: string; appSecret: string; ownerOpenId: string;
   port: number; maxConcurrent: number;
   projectsDir: string; claudeBin: string; bridgeDir: string;
   queueWhenActive: boolean; // true 时本地活跃会话的飞书消息先排队；默认 false 直接投递
-  permissionMode: 'auto' | 'default' | 'acceptEdits' | 'bypassPermissions'; // headless 续跑的权限模式
+  permissionMode: PermissionMode; // headless 续跑的权限模式，原样传给 claude --permission-mode
 }
 
 export function defaultsFor(bridgeDir: string) {
@@ -16,7 +18,7 @@ export function defaultsFor(bridgeDir: string) {
     projectsDir: path.join(os.homedir(), '.claude', 'projects'),
     claudeBin: 'claude', bridgeDir,
     queueWhenActive: false,
-    permissionMode: 'auto' as const, // 对齐 GUI：全不打扰；AskUserQuestion 仍走选择卡片
+    permissionMode: 'auto' as const, // CLI 原生 auto，对齐 GUI
   };
 }
 
