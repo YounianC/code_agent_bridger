@@ -85,6 +85,7 @@ export class BridgeDaemon {
   private handles = new Map<string, RunHandle>();
   private pendingPerms = new Map<string, {
     resolve: (d: PermissionDecision) => void; sessionId: string; timer: NodeJS.Timeout;
+    kind: 'choice' | 'permission'; // 选择卡片（AskUserQuestion）还是通用审批卡片
     cardMessageId?: string; // 审批卡片自身的消息 id，超时后用来刷成终态
   }>();
   // requestId 带每次启动的随机前缀：daemon 重启后遗留卡片的点击不会命中新进程里的同序号请求
@@ -378,6 +379,8 @@ export class BridgeDaemon {
           this.send('menu', this.feishu.sendCard(this.cfg.ownerOpenId, this.buildMenu('先选一个会话，再发消息给它')));
           return;
         }
+        // 会话正挂着选择/审批卡片：这一轮在等卡片结果，文字进队列会互相等死，直接当作卡片的回答
+        if (this.answerPendingWithText(row.sessionId, prompt)) return;
         await this.deliverText(row, prompt);
         return;
       }
@@ -696,10 +699,32 @@ export class BridgeDaemon {
         }
       }, PERMISSION_TIMEOUT_MS);
       timer.unref?.();
-      this.pendingPerms.set(requestId, { resolve, sessionId: req.sessionId, timer });
+      this.pendingPerms.set(requestId, { resolve, sessionId: req.sessionId, timer, kind: q ? 'choice' : 'permission' });
       this.send('permission card', this.feishu.sendCard(this.to(req.sessionId), card)
         .then(({ messageId }) => { const p = this.pendingPerms.get(requestId); if (p) p.cardMessageId = messageId; }));
     });
+  }
+
+  // 用户没点卡片而是直接发了文字：选择卡片当作自定义回答，审批卡片当作拒绝并附说明。
+  // 同一会话挂着多张卡片时回答最新的一张。返回是否消费了这条文字
+  private answerPendingWithText(sessionId: string, text: string): boolean {
+    const latest = [...this.pendingPerms.entries()].filter(([, p]) => p.sessionId === sessionId).pop();
+    if (!latest) return false;
+    const [requestId, p] = latest;
+    const cardId = p.cardMessageId;
+    const choice = p.kind === 'choice';
+    this.resolvePermission(requestId, {
+      behavior: 'deny',
+      message: choice
+        ? `用户没有选择给出的选项，而是在飞书上直接回复：「${text}」。请按这个回复继续执行，不要重复询问。`
+        : `用户拒绝了这次操作，并在飞书上补充说明：「${text}」。请按说明调整后继续。`,
+    });
+    if (cardId) {
+      this.send('pending card answered', this.feishu.updateCard(cardId, resolvedCard({
+        title: choice ? '✍️ 已直接回答' : '✏️ 已拒绝并补充说明', ok: choice, detail: text,
+      })));
+    }
+    return true;
   }
 
   resolvePermission(requestId: string, d: PermissionDecision): boolean {

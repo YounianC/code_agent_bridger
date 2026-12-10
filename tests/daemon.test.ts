@@ -463,6 +463,56 @@ test('AskUserQuestion renders option buttons; tapping one returns the choice', a
   expect(d.message).toContain('方案 B');
 });
 
+test('typing a reply while a choice card is pending answers the question instead of queueing', async () => {
+  await startSession('s1', transcriptWith('x'));
+  await select('s1');
+  await msg('go');
+  expect(runs.length).toBe(1);
+  const pending = daemon.handlePermissionRequest({
+    sessionId: 's1', toolName: 'AskUserQuestion',
+    input: { questions: [{ question: '选哪个方案？', options: [{ label: '方案 A' }, { label: '方案 B' }] }] },
+  });
+  await tick();
+  const cardId = lastOf('card')!.id!;
+  await msg('都不要，用方案 C');
+  const d = await pending;
+  expect(d.behavior).toBe('deny');
+  expect(d.message).toContain('都不要，用方案 C');
+  expect(reg.queueLength('s1')).toBe(0);
+  expect(runs.length).toBe(1); // 没有另起一轮
+  const upd = feishu.sent.filter(s => s.kind === 'update' && s.target === cardId);
+  expect(upd.length).toBe(1);
+  expect(str(upd[0].content)).toContain('都不要，用方案 C');
+});
+
+test('typing while a permission card is pending denies with the text as explanation', async () => {
+  await startSession('s1', transcriptWith('x'));
+  await select('s1');
+  await msg('go');
+  const pending = daemon.handlePermissionRequest({ sessionId: 's1', toolName: 'Bash', input: { command: 'rm -rf x' } });
+  await tick();
+  await msg('别删，先备份');
+  const d = await pending;
+  expect(d.behavior).toBe('deny');
+  expect(d.message).toContain('别删，先备份');
+  expect(reg.queueLength('s1')).toBe(0);
+});
+
+test('a pending card of another session does not swallow messages to the current session', async () => {
+  await startSession('s1', transcriptWith('x'));
+  await startSession('s2', transcript('s2', [userLine('y')]));
+  let settled = false;
+  const pending = daemon.handlePermissionRequest({ sessionId: 's1', toolName: 'Bash', input: {} });
+  void pending.then(() => { settled = true; });
+  await tick();
+  await select('s2');
+  await msg('hello s2');
+  await tick();
+  expect(settled).toBe(false);
+  expect(runs.at(-1)!.sessionId).toBe('s2');
+  expect(runs.at(-1)!.prompt).toBe('hello s2');
+});
+
 test('requestIds do not collide across daemon restarts; stale cards flip to expired', async () => {
   await startSession('s1', transcriptWith('x'));
   void daemon.handlePermissionRequest({ sessionId: 's1', toolName: 'Bash', input: {} });
