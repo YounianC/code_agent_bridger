@@ -1,3 +1,5 @@
+> **已过时（历史存档）**：本文是 V1 初版方案，其中的自动线程模式、推送档位等设计已移除，现行行为以仓库根目录 README 为准。
+
 # 飞书 × Claude Code 桥接 V1 实施计划
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
