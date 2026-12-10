@@ -7,6 +7,17 @@ const btn = (label: string, value: object, type = 'default') => ({
 });
 
 const md = (content: string) => ({ tag: 'markdown', content });
+
+// 一行按钮：不设 layout 时手机上每个按钮独占一行；2 个用二等分，3 个用三等分
+const row = (actions: object[]) => ({
+  tag: 'action', layout: actions.length >= 3 ? 'trisection' : 'bisected', actions,
+});
+// 多个按钮按每行两个排
+const rows2 = (actions: object[]) => {
+  const out: object[] = [];
+  for (let i = 0; i < actions.length; i += 2) out.push(row(actions.slice(i, i + 2)));
+  return out;
+};
 const UPDATABLE = { update_multi: true, wide_screen_mode: true };
 
 // ---- 单聊交互：菜单 / 会话列表 / 选项目 ----
@@ -24,21 +35,20 @@ export function menuCard(p: { current: CurrentInfo | null; pendingNewDir?: strin
     header: { title: { tag: 'plain_text', content: '🤖 Claude 会话菜单' }, template: 'blue' },
     elements: [
       md(lines.join('\n\n')),
-      { tag: 'action', actions: [
+      ...rows2([
         btn('🕘 最近会话', { action: 'list', page: '0' }, 'primary'),
         btn('📌 置顶会话', { action: 'pinned' }),
         btn('🆕 新会话', { action: 'new' }),
-      ] },
-      { tag: 'action', actions: [
-        btn('⏹ 停止', { action: 'stop' }),
         btn('↩️ 交还电脑', { action: 'release' }),
-      ] },
+        btn('⏹ 停止', { action: 'stop' }),
+      ]),
     ],
   };
 }
 
 export interface SessionItem {
   sessionId: string; label: string; ago: string; status: string; isCurrent: boolean; watched: boolean;
+  hasTopic?: boolean;
 }
 
 export function sessionListCard(p: { kind: 'recent' | 'pinned'; items: SessionItem[]; page: number; hasMore: boolean }): object {
@@ -51,30 +61,30 @@ export function sessionListCard(p: { kind: 'recent' | 'pinned'; items: SessionIt
     const n = p.page * 8 + i + 1;
     elements.push(md(`**${n}. ${it.label}**\n<font color='grey'>${it.ago}${it.status ? ' · ' + it.status : ''}</font>`));
     const ctx = { kind: p.kind, page: String(p.page) };
-    elements.push({ tag: 'action', actions: [
+    elements.push(row([
       it.isCurrent
         ? btn('✅ 当前会话', { action: 'menu' })
         : btn('▶️ 切换', { action: 'switch', sessionId: it.sessionId }, 'primary'),
       it.watched
         ? btn('🙈 不看了', { action: 'unwatch', sessionId: it.sessionId, ...ctx })
         : btn('👁 看进度', { action: 'watch', sessionId: it.sessionId, ...ctx }),
-    ] });
+      it.hasTopic
+        ? btn('🧵 话题置底', { action: 'topic', sessionId: it.sessionId, ...ctx })
+        : btn('🧵 开话题', { action: 'topic', sessionId: it.sessionId, ...ctx }),
+    ]));
   });
   const nav: object[] = [];
   if (p.kind === 'recent' && p.page > 0) nav.push(btn('⬅️ 上一页', { action: 'list', page: String(p.page - 1) }));
   if (p.kind === 'recent' && p.hasMore) nav.push(btn('下一页 ➡️', { action: 'list', page: String(p.page + 1) }));
   nav.push(btn('🏠 菜单', { action: 'menu' }));
-  elements.push({ tag: 'action', actions: nav });
+  elements.push(row(nav));
   return { config: UPDATABLE, header: { title: { tag: 'plain_text', content: head }, template: 'blue' }, elements };
 }
 
 export function projectPickCard(dirs: string[]): object {
   const elements: object[] = [md('选择新会话的项目目录，之后发的第一条消息就是新会话的开场')];
-  for (let i = 0; i < dirs.length; i += 2) {
-    elements.push({ tag: 'action', actions: dirs.slice(i, i + 2).map(d =>
-      btn(d.split('/').filter(Boolean).pop() ?? d, { action: 'newdir', dir: d })) });
-  }
-  elements.push({ tag: 'action', actions: [btn('🏠 菜单', { action: 'menu' })] });
+  elements.push(...rows2(dirs.map(d => btn(d.split('/').filter(Boolean).pop() ?? d, { action: 'newdir', dir: d }))));
+  elements.push(row([btn('🏠 菜单', { action: 'menu' })]));
   return { config: UPDATABLE, header: { title: { tag: 'plain_text', content: '🆕 新会话' }, template: 'green' }, elements };
 }
 
@@ -83,7 +93,7 @@ export function noticeCard(title: string, body: string, back = true): object {
   return {
     config: UPDATABLE,
     header: { title: { tag: 'plain_text', content: title }, template: 'green' },
-    elements: [md(body), ...(back ? [{ tag: 'action', actions: [btn('🏠 菜单', { action: 'menu' })] }] : [])],
+    elements: [md(body), ...(back ? [row([btn('🏠 菜单', { action: 'menu' })])] : [])],
   };
 }
 
@@ -97,11 +107,8 @@ export function decisionCard(p: { requestId: string; toolName: string; inputPrev
     elements: [
       ...(p.label ? [md(`<font color='grey'>${p.label}</font>`)] : []),
       { tag: 'div', text: { tag: 'lark_md', content: `**${p.toolName}**\n\`\`\`\n${truncate(p.inputPreview, 500)}\n\`\`\`` } },
-      { tag: 'action', actions: [
-        btn('✅ 允许', v('allow'), 'primary'),
-        btn('⛔ 拒绝', v('deny'), 'danger'),
-        btn('✏️ 拒绝并说明', v('deny-explain')),
-      ] },
+      row([btn('✅ 允许', v('allow'), 'primary'), btn('⛔ 拒绝', v('deny'), 'danger')]),
+      row([btn('✏️ 拒绝并说明', v('deny-explain'))]),
     ],
   };
 }
@@ -117,8 +124,8 @@ export function choiceCard(p: { requestId: string; question: string; options: Ch
     elements: [
       ...(p.label ? [md(`<font color='grey'>${p.label}</font>`)] : []),
       { tag: 'div', text: { tag: 'lark_md', content: truncate(p.question, 800) + (desc ? `\n\n${truncate(desc, 600)}` : '') } },
-      { tag: 'action', actions: p.options.slice(0, 6).map((o, i) =>
-        btn(o.label, { action: 'choice', requestId: p.requestId, label: o.label }, i === 0 ? 'primary' : 'default')) },
+      ...rows2(p.options.slice(0, 6).map((o, i) =>
+        btn(o.label, { action: 'choice', requestId: p.requestId, label: o.label }, i === 0 ? 'primary' : 'default'))),
     ],
   };
 }

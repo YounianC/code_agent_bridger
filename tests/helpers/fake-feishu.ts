@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import type { CardAction, FeishuPort, IncomingMessage } from '../../src/feishu/port.js';
 
 export class FakeFeishu implements FeishuPort {
@@ -21,6 +22,13 @@ export class FakeFeishu implements FeishuPort {
   }
   async addReaction(messageId: string, emoji: string) {
     this.reactions.push({ messageId, emoji });
+  }
+  downloads: Array<{ messageId: string; imageKey: string; destPath: string }> = [];
+  downloadFails = false;
+  async downloadImage(messageId: string, imageKey: string, destPath: string) {
+    if (this.downloadFails) throw new Error('no permission');
+    this.downloads.push({ messageId, imageKey, destPath });
+    fs.writeFileSync(destPath, 'png');
   }
   onMessage(h: (m: IncomingMessage) => void) { this.msgHandlers.push(h); }
   onCardAction(h: (a: CardAction) => void) { this.actionHandlers.push(h); }

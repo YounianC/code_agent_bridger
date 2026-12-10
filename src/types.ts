@@ -9,6 +9,7 @@ export interface SessionRow {
   pid: number | null;     // hook 上报的 claude 进程 PID
   readOffset: number;     // 转录已读字节偏移
   title: string | null;
+  topicRoot?: string | null; // 飞书单聊里为该会话开的话题的根消息 id
 }
 
 export interface HookEvent {

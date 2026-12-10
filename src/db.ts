@@ -4,13 +4,14 @@ import type { SessionRow, SessionState } from './types.js';
 const toRow = (r: any): SessionRow => ({
   sessionId: r.session_id, projectDir: r.project_dir, transcriptPath: r.transcript_path,
   state: r.state as SessionState, lastActivityAt: r.last_activity_at, pid: r.pid,
-  readOffset: r.read_offset, title: r.title,
+  readOffset: r.read_offset, title: r.title, topicRoot: r.topic_root ?? null,
 });
 
 const COLS: Record<keyof SessionRow, string> = {
   sessionId: 'session_id', projectDir: 'project_dir', transcriptPath: 'transcript_path',
   state: 'state',
   lastActivityAt: 'last_activity_at', pid: 'pid', readOffset: 'read_offset', title: 'title',
+  topicRoot: 'topic_root',
 };
 
 export class Registry {
@@ -29,6 +30,39 @@ export class Registry {
       -- 老库里还留着 root_message_id / thread_id / tier 列（线程模式与推送档位已移除），代码不再读写
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
     `);
+    // 话题模式（手动开话题）：老库补列。不复用老的 root_message_id，免得旧线程被自动复活
+    const cols = (this.db.prepare('PRAGMA table_info(sessions)').all() as any[]).map(c => c.name);
+    if (!cols.includes('topic_root')) this.db.exec('ALTER TABLE sessions ADD COLUMN topic_root TEXT');
+    // 一个会话的所有话题根（话题置底会开新话题，旧话题里回复仍发给它）；sessions.topic_root 是最新那个，输出发到那里
+    this.db.exec('CREATE TABLE IF NOT EXISTS topic_roots (root_id TEXT PRIMARY KEY, session_id TEXT NOT NULL)');
+  }
+
+  getSessionByTopic(rootId: string): SessionRow | undefined {
+    const r = this.db.prepare(`SELECT s.* FROM sessions s WHERE s.topic_root IS NOT NULL AND (s.topic_root = ?
+      OR s.session_id = (SELECT session_id FROM topic_roots WHERE root_id = ?))`).get(rootId, rootId);
+    return r ? toRow(r) : undefined;
+  }
+
+  /** 设置会话的最新话题根（null 表示关闭话题，旧话题根一并失效） */
+  setTopic(sessionId: string, rootId: string | null): void {
+    if (rootId == null) {
+      this.db.prepare('DELETE FROM topic_roots WHERE session_id = ?').run(sessionId);
+    } else {
+      this.db.prepare('INSERT OR REPLACE INTO topic_roots (root_id, session_id) VALUES (?, ?)').run(rootId, sessionId);
+    }
+    this.updateSession(sessionId, { topicRoot: rootId });
+  }
+
+  /** 分叉跟随：话题整体转给新会话 */
+  moveTopic(from: string, to: string): void {
+    const root = this.getSession(from)?.topicRoot ?? null;
+    this.db.prepare('UPDATE topic_roots SET session_id = ? WHERE session_id = ?').run(to, from);
+    this.updateSession(from, { topicRoot: null });
+    this.updateSession(to, { topicRoot: root });
+  }
+
+  topicSessionIds(): string[] {
+    return (this.db.prepare('SELECT session_id FROM sessions WHERE topic_root IS NOT NULL').all() as any[]).map(r => r.session_id);
   }
 
   // 全局键值（如单聊里的「当前会话」），重启后保留

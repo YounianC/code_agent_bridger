@@ -112,3 +112,25 @@ export function readTailTurns(filePath: string, bytes = 262_144): TranscriptTurn
     return parseLines(text).turns;
   } catch { return []; }
 }
+
+// 最后一条真实对话（用户/助手消息，不含注入的合成消息）的时间：文件修改时间会被进程退出、元数据写入等刷新，不准
+export function lastTurnAt(filePath: string, bytes = 262_144): number | null {
+  try {
+    const size = fs.statSync(filePath).size;
+    const len = Math.min(size, bytes);
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(len);
+    try { fs.readSync(fd, buf, 0, len, size - len); } finally { fs.closeSync(fd); }
+    const lines = buf.toString('utf8').split('\n');
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      if (!line.includes('"timestamp"')) continue;
+      let j: any;
+      try { j = JSON.parse(line); } catch { continue; } // 被截断的首行/半行
+      if (j.isMeta || (j.type !== 'user' && j.type !== 'assistant')) continue;
+      const t = Date.parse(j.timestamp);
+      if (!Number.isNaN(t)) return t;
+    }
+  } catch { /* 文件不可读 */ }
+  return null;
+}

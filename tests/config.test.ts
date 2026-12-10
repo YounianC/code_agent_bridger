@@ -13,7 +13,7 @@ test('save then load roundtrip, defaults filled', () => {
   expect(cfg.appId).toBe('a');
   expect(cfg.ownerOpenId).toBe('ou_x');
   expect(cfg.port).toBe(8747);
-  expect(cfg.maxConcurrent).toBe(2);
+  expect(cfg.maxConcurrent).toBe(4);
   expect(cfg.claudeBin).toBe('claude');
 });
 

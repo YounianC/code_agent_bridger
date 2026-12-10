@@ -44,6 +44,8 @@ async function startSession(id: string, tp: string, cwd?: string) {
 
 const msg = (text: string, messageId = `m_${Math.random()}`) =>
   daemon.handleIncomingMessage({ openId: 'ou_me', text, messageId });
+const topicMsg = (root: string, text: string) =>
+  daemon.handleIncomingMessage({ openId: 'ou_me', text, messageId: `m_${Math.random()}`, rootId: root });
 const click = (value: Record<string, string>, messageId = 'om_card') =>
   daemon.handleCardAction({ openId: 'ou_me', messageId, value });
 const select = (id: string) => click({ action: 'switch', sessionId: id }, 'om_list');
@@ -51,7 +53,7 @@ const select = (id: string) => click({ action: 'switch', sessionId: id }, 'om_li
 const lastOf = (kind: string) => feishu.sent.filter(s => s.kind === kind).pop();
 const str = (x: unknown) => typeof x === 'string' ? x : JSON.stringify(x);
 
-function makeDaemon(overrides: { log?: (s: string) => void; desktop?: DesktopOps } = {}) {
+function makeDaemon(overrides: { log?: (s: string) => void; desktop?: DesktopOps; titleFn?: (t: string) => Promise<string | null> } = {}) {
   return new BridgeDaemon({
     cfg: {
       appId: 'a', appSecret: 's', ownerOpenId: 'ou_me', port: 18750, maxConcurrent: 2,
@@ -62,6 +64,7 @@ function makeDaemon(overrides: { log?: (s: string) => void; desktop?: DesktopOps
     probes: { isPidAlive: () => false, transcriptMtimeMs: () => clock.t - 60_000 },
     now: () => clock.t, runFn: fakeRun as any, mcpEntry: '/x/permission-mcp.js',
     desktop: noopDesktopOps, // 默认不碰真实的 ~/.claude/sessions
+    titleFn: async () => null, // 不真的调 claude 起标题
     ...overrides,
   });
 }
@@ -226,7 +229,12 @@ test('new session: pick a project dir, next message starts it with --session-id'
   const pick = str(lastOf('update')!.content);
   expect(pick).toContain(`"dir":"${realDir}"`);
   await click({ action: 'newdir', dir: realDir });
-  await msg('帮我写个脚本');
+  await tick();
+  const root = feishu.sent.filter(s => s.kind === 'card' && s.target === 'ou_me' && str(s.content).includes('新会话')).pop()!.id!;
+  await select('old'); // 当前会话是别的，不受影响
+  await msg('不该开新会话的消息'); // 话题外的消息不会开新会话
+  runs.length = 0;
+  await topicMsg(root, '帮我写个脚本');
   expect(runs.length).toBe(1);
   expect(runs[0].isNew).toBe(true);
   expect(runs[0].projectDir).toBe(realDir);
@@ -234,15 +242,19 @@ test('new session: pick a project dir, next message starts it with --session-id'
   expect(id).toMatch(/^[0-9a-f-]{36}$/);
   const tp = reg.getSession(id)!.transcriptPath;
   expect(tp).toBe(path.join(transcriptDirFor(path.join(dir, 'projects'), realDir), `${id}.jsonl`));
-  expect(reg.getMeta('current')).toBe(id);
-  expect(reg.getMeta('newDir')).toBeNull();
+  expect(reg.getMeta('current')).toBe('old');
+  expect(reg.getSession(id)!.topicRoot).toBe(root); // 新会话绑在这个话题上
+  expect(reg.getMeta(`newTopic:${root}`)).toBeNull();
+  const title = feishu.sent.filter(s => s.kind === 'update' && s.target === root).pop()!;
+  expect(title.content.header.title.content).toContain('帮我写个脚本'); // 话题卡片换成会话名
   // 首轮写出转录后，后续轮次走 --resume
   fs.mkdirSync(path.dirname(tp), { recursive: true });
   fs.writeFileSync(tp, userLine('帮我写个脚本') + '\n');
   runs[0].handle.finish();
   await runs[0].handle.done;
   await tick();
-  await msg('再改一下');
+  await topicMsg(root, '再改一下');
+  expect(runs[1].sessionId).toBe(id);
   expect(runs[1].isNew).toBe(false);
 });
 
@@ -347,13 +359,37 @@ test('result identical to last streamed assistant text is pushed only once', asy
   expect(feishu.sent.filter(s => s.kind === 'md' && str(s.content).includes('答案正文')).length).toBe(1);
 });
 
-test('incoming text gets a reaction receipt; image-only message gets a friendly reply', async () => {
+test('tool calls show in a progress card that closes before the next text segment', async () => {
+  await startSession('s1', transcriptWith('x'));
+  await select('s1');
+  await msg('go');
+  const ev = runs[0].ev;
+  ev.onToolUse!('Bash', { command: 'npm test', description: '跑测试' });
+  ev.onToolUse!('Read', { file_path: '/p/a.ts' });
+  await tick();
+  const cards = () => feishu.sent.filter(s => str(s.content).includes('进行中') || str(s.content).includes('执行了'));
+  expect(cards()[0].kind).toBe('card');
+  expect(str(cards()[0].content)).toContain('跑测试');
+  ev.onAssistantText('中间说一句');
+  await tick();
+  const last = cards().at(-1)!;
+  expect(last.kind).toBe('update');
+  expect(str(last.content)).toContain('执行了 2 步');
+  ev.onToolUse!('Grep', { pattern: 'foo' });
+  runs[0].handle.finish();
+  await tick();
+  const fresh = feishu.sent.filter(s => s.kind === 'card' && str(s.content).includes('Grep'));
+  expect(fresh.length).toBe(1);
+  expect(str(cards().at(-1)!.content)).toContain('执行了 1 步');
+});
+
+test('incoming text gets a reaction receipt; empty content gets a friendly reply', async () => {
   await startSession('s1', transcriptWith('x'));
   await select('s1');
   await msg('干活', 'om_msg1');
   await msg('', 'om_img');
   expect(feishu.reactions).toEqual([{ messageId: 'om_msg1', emoji: 'Get' }, { messageId: 'om_img', emoji: 'Get' }]);
-  expect(feishu.sent.some(s => s.kind === 'text' && str(s.content).includes('图片'))).toBe(true);
+  expect(feishu.sent.some(s => s.kind === 'text' && str(s.content).includes('空内容'))).toBe(true);
   expect(runs.length).toBe(1);
 });
 
@@ -531,12 +567,12 @@ test('release gives the refresh hint only when the last user turn came from Feis
   await startSession('s1', transcriptWith('初始任务'));
   await select('s1');
   await msg('交还');
-  expect(str(lastOf('text')!.content)).toContain('/refresh-session 暗号测试');
+  expect(str(lastOf('text')!.content)).toContain('Ctrl+R 刷新，「暗号测试」');
 
   daemon = makeDaemon({ desktop: desktopOps('idle', 'claude-desktop') });
   await select('s1');
   await msg('交还');
-  expect(str(lastOf('text')!.content)).not.toContain('/refresh-session');
+  expect(str(lastOf('text')!.content)).not.toContain('Ctrl+R');
 });
 
 test('busy desktop session is not killed: message queues with desktop notice, /now does not override', async () => {
@@ -555,4 +591,183 @@ test('busy desktop session is not killed: message queues with desktop notice, /n
   expect(await daemon.tryDeliver('s1')).toBe(true);
   expect(ops.killed).toEqual([4242]);
   await daemon.stop();
+});
+
+// ---- 话题：每个会话在单聊里开一个话题，并行驱动 ----
+
+
+async function openTopic(id: string): Promise<string> {
+  await click({ action: 'topic', sessionId: id, kind: 'recent', page: '0' }, 'om_list');
+  await tick();
+  const root = feishu.sent.filter(s => s.kind === 'card' && str(s.content).includes('👇 点下面的回复进入话题，在话题里')).pop()!;
+  expect(root.target).toBe('ou_me'); // 话题根发在单聊里
+  return root.id!;
+}
+
+test('open topic: root card shows the session; replies in the topic go to that session without switching', async () => {
+  await startSession('s1', transcript('s1', [userLine('修 bug', { cwd: '/p/app' }), asstLine('改好了')]), '/p/app');
+  await startSession('s2', transcript('s2', [userLine('写文档', { cwd: '/p/doc' })]), '/p/doc');
+  await select('s1'); // 当前会话是 s1
+  const root2 = await openTopic('s2');
+  expect(reg.getSession('s2')?.topicRoot).toBe(root2);
+  expect(str(lastOf('update')!.content)).toContain('话题置底'); // 列表原地刷新
+  const rootCard = str(feishu.sent.find(s => s.id === root2)!.content);
+  expect(rootCard).not.toContain('写文档</'); // 话题卡片保持短小，不放最近一轮
+  expect(rootCard).not.toContain('最近一轮');
+  const intro = feishu.sent.find(s => s.kind === 'md' && s.target === `thread:${root2}`);
+  expect(str(intro!.content)).toContain('在这里回复'); // 话题马上有第一条，卡片下出现回复入口
+  expect(str(intro!.content)).toContain('🧑 写文档'); // 最近一轮放在话题里
+
+  await topicMsg(root2, '补一段安装说明');
+  expect(runs.map(r => [r.sessionId, r.prompt])).toEqual([['s2', '补一段安装说明']]);
+  await msg('跑测试'); // 话题外的消息照旧发给当前会话
+  expect(runs.map(r => r.sessionId)).toEqual(['s2', 's1']); // 两个会话并行
+
+  runs[0].handle.finish();
+  await runs[0].handle.done;
+  await tick();
+  const outs = feishu.sent.filter(s => s.kind === 'md' && str(s.content).includes('完成了'));
+  expect(outs.map(o => o.target)).toEqual([`thread:${root2}`]); // s2 的输出回到它的话题
+  expect(str(outs[0].content)).not.toContain('[doc]'); // 话题里不加会话标签
+});
+
+test('topic session: permission cards and progress go into the topic', async () => {
+  await startSession('s2', transcript('s2', [userLine('写文档')]));
+  const root = await openTopic('s2');
+  await topicMsg(root, '开始');
+  runs[0].ev.onToolUse?.('Read', { file_path: '/p/README.md' });
+  void daemon.handlePermissionRequest({ sessionId: 's2', toolName: 'Bash', input: { command: 'rm -rf x' } });
+  await tick();
+  const cards = feishu.sent.filter(s => s.kind === 'card' && s.id !== root);
+  expect(cards.length).toBeGreaterThanOrEqual(2);
+  expect(cards.every(c => c.target === `thread:${root}`)).toBe(true);
+});
+
+test('topic session gets local progress pushes even when not current or watched', async () => {
+  const tp = transcript('s2', [userLine('写文档')]);
+  await startSession('s2', tp);
+  const root = await openTopic('s2');
+  fs.appendFileSync(tp, userLine('电脑上补一句') + '\n' + asstLine('好的') + '\n');
+  daemon.handleTranscriptChange({ sessionId: 's2', transcriptPath: tp });
+  daemon.handleHookEvent({ hook_event_name: 'Stop', session_id: 's2' });
+  await tick();
+  const push = lastOf('md')!;
+  expect(push.target).toBe(`thread:${root}`);
+  expect(str(push.content)).toContain('电脑上补一句');
+});
+
+test('「交还」inside a topic closes it; the topic no longer routes and the session is not released elsewhere', async () => {
+  await startSession('s1', transcript('s1', [userLine('修 bug')]));
+  await startSession('s2', transcript('s2', [userLine('写文档')]));
+  await select('s1');
+  const root = await openTopic('s2');
+  await topicMsg(root, '交还');
+  expect(reg.getSession('s2')?.topicRoot).toBeNull();
+  expect(lastOf('md')!.target).toBe(`thread:${root}`); // 关闭回执发在话题里
+  expect(str(lastOf('md')!.content)).toContain('话题已关闭');
+  expect(reg.getMeta('current')).toBe('s1'); // 当前会话不受影响
+});
+
+test('clicking an open topic again moves it to the bottom; the old topic still routes to the session', async () => {
+  await startSession('s1', transcript('s1', [userLine('修 bug')]));
+  await startSession('s2', transcript('s2', [userLine('写文档')]));
+  await select('s1');
+  const oldRoot = await openTopic('s2');
+  await click({ action: 'topic', sessionId: 's2', kind: 'recent', page: '0' }, 'om_list');
+  await tick();
+  const roots = feishu.sent.filter(s => s.kind === 'card' && s.target === 'ou_me' && str(s.content).includes('👇 点下面的回复进入话题，在话题里'));
+  const newRoot = roots.pop()!.id!;
+  expect(newRoot).not.toBe(oldRoot);
+  expect(reg.getSession('s2')?.topicRoot).toBe(newRoot);
+  expect(feishu.sent.some(s => s.target === `thread:${oldRoot}` && str(s.content).includes('移到最新位置'))).toBe(true);
+
+  await topicMsg(oldRoot, '旧话题里说的'); // 旧话题回复仍然发给 s2
+  expect(runs.map(r => [r.sessionId, r.prompt])).toEqual([['s2', '旧话题里说的']]);
+  runs[0].handle.finish();
+  await runs[0].handle.done;
+  await tick();
+  expect(lastOf('md')!.target).toBe(`thread:${newRoot}`); // 输出发到最新的话题
+
+  await topicMsg(newRoot, '交还'); // 关闭后新旧话题都不再路由
+  expect(reg.getSessionByTopic(oldRoot)).toBeUndefined();
+  expect(reg.getSessionByTopic(newRoot)).toBeUndefined();
+});
+
+test('fork-follow moves the topic to the new branch', async () => {
+  const tp = transcript('s2', [userLine('写文档', { uuid: 'u1' })]);
+  await startSession('s2', tp);
+  const root = await openTopic('s2');
+  const forked = transcript('s2b', [userLine('写文档', { uuid: 'u1' }), asstLine('继续')]);
+  await startSession('s2b', forked);
+  await tick();
+  expect(reg.getSession('s2b')?.topicRoot).toBe(root);
+  expect(reg.getSession('s2')?.topicRoot).toBeNull();
+});
+
+test('recent list uses the last real conversation time, not the file mtime', async () => {
+  const iso = (msAgo: number) => new Date(clock.t - msAgo).toISOString();
+  // a：3 小时前聊过，但文件刚被写过（进程退出补写的非对话行）；b：10 分钟前聊过
+  const a = transcript('a', [userLine('老会话', { timestamp: iso(3 * 3600_000) }), JSON.stringify({ type: 'cost-state', timestamp: iso(1000) })]);
+  const b = transcript('b', [userLine('新会话', { timestamp: iso(10 * 60_000) })]);
+  fs.utimesSync(a, new Date(clock.t / 1000 * 1000), new Date(clock.t));
+  fs.utimesSync(b, new Date(clock.t - 10 * 60_000), new Date(clock.t - 10 * 60_000));
+  await click({ action: 'list', page: '0' });
+  const list = str(lastOf('update')!.content);
+  expect(list.indexOf('新会话')).toBeLessThan(list.indexOf('老会话')); // 按对话时间排
+  expect(list).toContain('3 小时前');
+  expect(list).toContain('10 分钟前');
+});
+
+test('topic root card is titled with the session name and refreshed on restart', async () => {
+  await startSession('s2', transcript('s2', [userLine('写文档', { cwd: '/p/doc' })]), '/p/doc');
+  const root = await openTopic('s2');
+  const card = feishu.sent.find(s => s.id === root)!;
+  expect(card.content.header.title.content).toBe('写文档 · doc');
+  daemon.recover();
+  await tick();
+  const upd = feishu.sent.filter(s => s.kind === 'update' && s.target === root).pop()!;
+  expect(upd.content.header.title.content).toBe('写文档 · doc');
+});
+
+// ---- 图片 ----
+
+test('images are downloaded and their paths are appended to the prompt', async () => {
+  await startSession('s1', transcriptWith('x'));
+  await select('s1');
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '看下这个报错', messageId: 'om_img1', imageKeys: ['k1', 'k2'] });
+  expect(feishu.downloads.map(d => d.imageKey)).toEqual(['k1', 'k2']);
+  expect(runs.length).toBe(1);
+  expect(runs[0].prompt).toContain('看下这个报错');
+  expect(runs[0].prompt).toContain(path.join(dir, 'images', 'om_img1-1.png'));
+  expect(runs[0].prompt).toContain('om_img1-2.png');
+  expect(fs.existsSync(path.join(dir, 'images', 'om_img1-1.png'))).toBe(true);
+});
+
+test('image-only message is sent; a failed download tells the user and sends nothing', async () => {
+  await startSession('s1', transcriptWith('x'));
+  await select('s1');
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '', messageId: 'om_img2', imageKeys: ['k1'] });
+  expect(runs.length).toBe(1);
+  expect(runs[0].prompt).toContain('om_img2-1.png');
+  runs[0].handle.finish();
+  await runs[0].handle.done;
+  await tick();
+  feishu.downloadFails = true;
+  await daemon.handleIncomingMessage({ openId: 'ou_me', text: '再看这张', messageId: 'om_img3', imageKeys: ['k3'] });
+  expect(runs.length).toBe(1);
+  expect(str(lastOf('text')!.content)).toContain('图片下载失败');
+});
+
+test('a session started in a topic gets a short generated title on its topic card', async () => {
+  daemon = makeDaemon({ titleFn: async t => (t.includes('WAF') ? '排查WAF拦截' : null) });
+  const realDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-proj-'));
+  await click({ action: 'newdir', dir: realDir });
+  await tick();
+  const root = feishu.sent.filter(s => s.kind === 'card' && str(s.content).includes('新会话 · ')).pop()!.id!;
+  await topicMsg(root, 'https://rhino.example/log?x=1 帮我看下为什么被 WAF 拦截');
+  await tick();
+  const id = runs[0].sessionId;
+  expect(reg.getSession(id)!.title).toBe('排查WAF拦截');
+  const last = feishu.sent.filter(s => s.kind === 'update' && s.target === root).pop()!;
+  expect(last.content.header.title.content).toBe(`排查WAF拦截 · ${path.basename(realDir)}`);
 });

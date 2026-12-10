@@ -43,3 +43,10 @@ test('decisionCard carries requestId in button values', () => {
   expect(card).toContain('"decision":"allow"');
   expect(card).toContain('"decision":"deny"');
 });
+
+test('button rows carry a layout so phones show two per row', () => {
+  const card: any = menuCard({ current: null, watching: [] });
+  const rows = card.elements.filter((e: any) => e.tag === 'action');
+  expect(rows.every((r: any) => r.actions.length <= 2 && r.layout === 'bisected')).toBe(true);
+  expect(rows.map((r: any) => r.actions.length)).toEqual([2, 2, 1]);
+});

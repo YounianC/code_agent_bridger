@@ -3,7 +3,7 @@ export type Command =
   | { kind: 'now' } | { kind: 'menu' } | { kind: 'release' } | { kind: 'text'; text: string };
 
 const MENU = new Set(['菜单', '/m', '/menu', 'menu', '/菜单']);
-const RELEASE = new Set(['/back', '/release', '交还', '/交还', '交还电脑']);
+const RELEASE = new Set(['/back', '/release', '交还', '/交还', '交还电脑', '关闭话题', '/close']);
 
 export function parseIncoming(raw: string): Command {
   const t = raw.trim();

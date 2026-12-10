@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { BridgeConfig } from './config.js';
 import { Registry } from './db.js';
-import type { CardAction, FeishuPort, IncomingMessage } from './feishu/port.js';
+import { threadTarget, type CardAction, type FeishuPort, type IncomingMessage } from './feishu/port.js';
 import {
   choiceCard, decisionCard, errorCard, menuCard, noticeCard, projectPickCard, resolvedCard,
   sessionListCard, truncate, type SessionItem,
@@ -14,10 +14,12 @@ import {
   ARCHIVE_AFTER_MS, decideDelivery, finalCheck, livePidProbe, type Probes,
 } from './state.js';
 import {
-  extractCwd, extractFirstUserText, extractSummary, firstLineKey, readIncremental, readTailTurns,
+  extractCwd, extractFirstUserText, extractSummary, firstLineKey, lastTurnAt, readIncremental, readTailTurns,
 } from './transcript.js';
+import { ProgressCard, describeTool } from './progress.js';
 import { runResume, type RunHandle } from './runner.js';
 import { startWatcher } from './watcher.js';
+import { claudeTitleFn, type TitleFn } from './title.js';
 import {
   DESKTOP_ENTRYPOINT, prepareForHeadless, realDesktopOps, suppressRespawn, type DesktopOps,
 } from './desktop.js';
@@ -36,6 +38,7 @@ const PLACEHOLDER_TITLE = '新会话';
 const META_CURRENT = 'current';
 const META_WATCHING = 'watching';
 const META_NEW_DIR = 'newDir';
+const metaNewTopic = (rootId: string) => `newTopic:${rootId}`; // 还没发开场消息的新会话话题 -> 项目目录
 
 // 合成消息（命令注入/skill 注入/系统提示）不适合做标题
 function isSyntheticText(t: string): boolean {
@@ -70,6 +73,7 @@ export interface DaemonDeps {
   now?: () => number; runFn?: typeof runResume; mcpEntry: string;
   log?: (s: string) => void;
   desktop?: DesktopOps;
+  titleFn?: TitleFn; // 飞书新开会话的标题生成，默认调 claude haiku
 }
 
 interface TranscriptFile { sessionId: string; transcriptPath: string; mtimeMs: number }
@@ -92,12 +96,14 @@ export class BridgeDaemon {
   private watcher?: { close(): Promise<void> };
   private sweepTimer?: NodeJS.Timeout;
   private desktop: DesktopOps;
+  private titleFn: TitleFn;
   private starting = new Set<string>();                 // tryDeliver 异步准备中的会话，防并发重复启动
   private blocked = new Map<string, 'desktop-busy'>();  // 最近一次未能投递的原因（用于给飞书提示）
   private retryTimers = new Map<string, NodeJS.Timeout>();
   private pushTimers = new Map<string, NodeJS.Timeout>();
   private fresh = new Set<string>();                    // 飞书上新开、还没有转录的会话（首轮用 --session-id）
   private deskCache?: { at: number; index: Map<string, string> };
+  private turnAtCache = new Map<string, { mtimeMs: number; at: number }>(); // 转录路径 -> 最后对话时间
 
   constructor(d: DaemonDeps) {
     this.cfg = d.cfg; this.reg = d.registry; this.feishu = d.feishu;
@@ -105,6 +111,7 @@ export class BridgeDaemon {
     this.runFn = d.runFn ?? runResume; this.mcpEntry = d.mcpEntry;
     this.log = d.log ?? (() => {});
     this.desktop = d.desktop ?? realDesktopOps();
+    this.titleFn = d.titleFn ?? claudeTitleFn(d.cfg.claudeBin);
     this.feishu.onMessage(m => { void this.handleIncomingMessage(m); });
     this.feishu.onCardAction(a => { void this.handleCardAction(a); });
   }
@@ -149,6 +156,10 @@ export class BridgeDaemon {
         this.registerSession(f.sessionId, f.transcriptPath, path.dirname(f.transcriptPath));
       }
     }
+    for (const id of this.reg.topicSessionIds()) {
+      const row = this.reg.getSession(id)!;
+      this.send('topic root refresh', this.feishu.updateCard(row.topicRoot!, this.topicCard(row)));
+    }
     for (const s of this.reg.listSessions(['bridge-running'])) {
       this.reg.updateSession(s.sessionId, { state: 'idle' });
       this.out(s.sessionId, '⚠️ daemon 重启，上一轮已中断，可重发消息');
@@ -192,6 +203,7 @@ export class BridgeDaemon {
     try { size = fs.statSync(transcriptPath).size; } catch { /* 保持 0 */ }
     this.reg.updateSession(sessionId, { readOffset: size }); // 历史已推过，不重复
     if (this.currentId() === origin.sessionId) this.reg.setMeta(META_CURRENT, sessionId);
+    if (origin.topicRoot) this.reg.moveTopic(origin.sessionId, sessionId); // 话题跟着新分支走
     const w = this.watching();
     if (w.includes(origin.sessionId)) this.setWatching(w.map(x => x === origin.sessionId ? sessionId : x));
     this.out(sessionId, '🔀 会话在本地分叉延续，已自动跟随新分支');
@@ -204,7 +216,7 @@ export class BridgeDaemon {
 
   // 在同一转录目录下找首行 uuid 相同、文件不大于新转录、且被关注（当前/看进度/有积压）的会话
   private findForkOrigin(sessionId: string, transcriptPath: string): SessionRow | null {
-    const followed = new Set([this.currentId(), ...this.watching(), ...this.reg.queuedSessionIds()]);
+    const followed = new Set([this.currentId(), ...this.watching(), ...this.reg.topicSessionIds(), ...this.reg.queuedSessionIds()]);
     const candidates = this.reg.listSessions()
       .filter(s => s.sessionId !== sessionId && followed.has(s.sessionId)
         && path.dirname(s.transcriptPath) === path.dirname(transcriptPath));
@@ -236,8 +248,9 @@ export class BridgeDaemon {
     this.reg.setMeta(META_WATCHING, ids.length ? JSON.stringify([...new Set(ids)]) : null);
   }
 
+  // 当前会话、看进度的会话、开了话题的会话：电脑上的进展会推到飞书
   private isFollowed(id: string): boolean {
-    return this.currentId() === id || this.watching().includes(id);
+    return this.currentId() === id || this.watching().includes(id) || !!this.reg.getSession(id)?.topicRoot;
   }
 
   // 开始关注时从文件末尾读起：历史不补推，只推之后的新进展
@@ -326,9 +339,13 @@ export class BridgeDaemon {
     if (m.openId !== this.cfg.ownerOpenId) return;
     const cmd = parseIncoming(m.text);
     if (cmd.kind === 'menu') { this.send('menu', this.feishu.sendCard(this.cfg.ownerOpenId, this.buildMenu())); return; }
+
+    // 在某个会话的话题里发的消息：发给那个会话，不看「当前会话」
+    const topic = m.rootId ? this.reg.getSessionByTopic(m.rootId) : undefined;
+    if (topic && cmd.kind === 'release') { this.closeTopic(topic.sessionId); return; }
     if (cmd.kind === 'release') { this.text(this.release()); return; }
 
-    const cur = this.currentId();
+    const cur = topic?.sessionId ?? this.currentId();
     const row = cur ? this.reg.getSession(cur) : undefined;
     if (cmd.kind !== 'text' && !row) { this.text('还没有选中会话，发「菜单」选择一个'); return; }
 
@@ -338,7 +355,7 @@ export class BridgeDaemon {
         this.out(r.sessionId, `状态：${this.statusText(r) || '空闲'}\n队列：${this.reg.queueLength(r.sessionId)} 条\n最近活动：${new Date(r.lastActivityAt).toLocaleString()}`);
         return;
       }
-      case 'stop': { this.text(this.stopCurrent()); return; }
+      case 'stop': { this.out(row!.sessionId, this.stopRun(row!.sessionId)); return; }
       case 'now': {
         const started = await this.tryDeliver(row!.sessionId, true);
         if (!started && this.blocked.get(row!.sessionId) === 'desktop-busy') {
@@ -348,21 +365,45 @@ export class BridgeDaemon {
       }
       case 'text': {
         this.send(`addReaction(${m.messageId})`, this.feishu.addReaction(m.messageId, 'Get')); // 回执：了解
-        if (!cmd.text.trim()) {
-          // 纯图片/空内容：post 提取不到文字时不静默丢弃
-          this.text('🖼️ 只收到图片或空内容——图片暂不支持，请用文字描述（可以图文一起发，我会读文字部分）');
-          return;
-        }
+        const reply = (t: string) => topic ? this.out(topic.sessionId, t) : this.text(t);
+        const prompt = await this.withImages(m, cmd.text, reply);
+        if (prompt == null) return;
+        if (!prompt.trim()) { reply('🫥 收到的是空内容，没有可发送的文字或图片'); return; }
+        // 新会话话题里的第一条消息：就是新会话的开场
+        const newTopicDir = m.rootId && !topic ? this.reg.getMeta(metaNewTopic(m.rootId)) : null;
+        if (newTopicDir) { await this.startNewSession(newTopicDir, prompt, m.rootId); return; }
         const newDir = this.reg.getMeta(META_NEW_DIR);
-        if (!row && newDir) { await this.startNewSession(newDir, cmd.text); return; }
+        if (!row && newDir) { await this.startNewSession(newDir, prompt); return; }
         if (!row) {
           this.send('menu', this.feishu.sendCard(this.cfg.ownerOpenId, this.buildMenu('先选一个会话，再发消息给它')));
           return;
         }
-        await this.deliverText(row, cmd.text);
+        await this.deliverText(row, prompt);
         return;
       }
     }
+  }
+
+  // 消息里的图片下载到本地，路径附在文字后面交给 Claude（它会用 Read 看图）。下载失败返回 null 并告知用户
+  private async withImages(m: IncomingMessage, text: string, reply: (t: string) => void): Promise<string | null> {
+    const keys = m.imageKeys ?? [];
+    if (!keys.length) return text;
+    const dir = path.join(this.cfg.bridgeDir, 'images');
+    const paths: string[] = [];
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      for (const [i, key] of keys.entries()) {
+        const p = path.join(dir, `${m.messageId}-${i + 1}.png`);
+        await this.feishu.downloadImage(m.messageId, key, p);
+        paths.push(p);
+      }
+    } catch (e) {
+      this.log(`download image ${m.messageId} failed: ${(e as Error)?.message ?? e}`);
+      reply('🖼️ 图片下载失败（飞书应用可能还没开通 im:resource 权限），这条消息没有发送；可以先用文字描述');
+      return null;
+    }
+    const list = paths.map(p => `- ${p}`).join('\n');
+    return `${text.trim() ? text.trim() + '\n\n' : ''}[我在飞书上发了 ${paths.length} 张图片，请用 Read 工具查看]\n${list}`;
   }
 
   private async deliverText(row: SessionRow, text: string): Promise<void> {
@@ -385,17 +426,46 @@ export class BridgeDaemon {
   }
 
   // 飞书上新开会话：指定 id 让 claude 用它建会话，之后与其他会话一样续跑
-  private async startNewSession(dir: string, text: string): Promise<void> {
+  // 新会话：在话题里开（topicRoot）则绑定到话题、不动当前会话；否则（老流程）成为当前会话
+  private async startNewSession(dir: string, text: string, topicRoot?: string): Promise<void> {
     const id = randomUUID();
     const transcriptPath = path.join(transcriptDirFor(this.cfg.projectsDir, dir), `${id}.jsonl`);
     this.reg.upsertSession({ sessionId: id, projectDir: dir, transcriptPath, now: this.now() });
-    this.reg.updateSession(id, { title: oneLine(text), state: 'idle' });
-    this.reg.setMeta(META_CURRENT, id);
-    this.reg.setMeta(META_NEW_DIR, null);
+    this.reg.updateSession(id, { title: oneLine(text.split('\n')[0]), state: 'idle' });
+    if (topicRoot) {
+      this.reg.setMeta(metaNewTopic(topicRoot), null);
+      this.reg.setTopic(id, topicRoot);
+      // 话题卡片标题从「新会话」先换成首条消息，再换成起好的短标题
+      this.send('topic root title', this.feishu.updateCard(topicRoot, this.topicCard(this.reg.getSession(id)!)));
+      void this.titleFn(text).then(title => {
+        if (!title) return;
+        this.reg.updateSession(id, { title });
+        const row = this.reg.getSession(id);
+        if (row?.topicRoot) this.send('topic root title', this.feishu.updateCard(row.topicRoot, this.topicCard(row)));
+      });
+    } else {
+      this.reg.setMeta(META_CURRENT, id);
+      this.reg.setMeta(META_NEW_DIR, null);
+      this.out(id, '🆕 已新开会话，之后直接发消息即可继续');
+    }
     this.fresh.add(id);
     this.reg.enqueue(id, text, this.now());
-    this.out(id, '🆕 已新开会话，之后直接发消息即可继续');
     await this.tryDeliver(id, true);
+  }
+
+  // 选完目录：在单聊底部开一个新会话话题，话题里的第一条消息就是开场。返回错误文案或 null
+  private async openNewSessionTopic(dir: string): Promise<string | null> {
+    const name = path.basename(dir) || dir;
+    try {
+      const { messageId } = await this.feishu.sendCard(this.cfg.ownerOpenId, noticeCard(`新会话 · ${name}`,
+        `👇 点下面的回复进入话题，第一条消息就是新会话的开场\n<font color='grey'>${dir}</font>`, false));
+      this.reg.setMeta(metaNewTopic(messageId), dir);
+      this.send('topic intro', this.feishu.sendText(threadTarget(messageId), '💬 在这里发第一条消息开始新会话，之后的对话也都在这里'));
+      return null;
+    } catch (e) {
+      this.log(`new session topic failed: ${(e as Error)?.message ?? e}`);
+      return '发送话题卡片失败，稍后再试';
+    }
   }
 
   async handleCardAction(a: CardAction): Promise<void> {
@@ -426,15 +496,24 @@ export class BridgeDaemon {
         update(this.buildList(kind, Number(v.page) || 0));
         return;
       }
+      case 'topic': {
+        if (!v.sessionId) return;
+        const err = await this.openTopic(v.sessionId);
+        update(err ? noticeCard('⚠️ 开话题失败', err) : this.buildList(v.kind === 'pinned' ? 'pinned' : 'recent', Number(v.page) || 0));
+        return;
+      }
       case 'new': update(projectPickCard(this.recentDirs())); return;
       case 'newdir': {
         if (!v.dir) return;
-        this.reg.setMeta(META_NEW_DIR, v.dir);
-        this.reg.setMeta(META_CURRENT, null);
-        update(noticeCard('🆕 新会话', `目录：\`${v.dir}\`\n\n现在发的下一条消息就是新会话的开场`));
+        const err = await this.openNewSessionTopic(v.dir);
+        update(err ? noticeCard('⚠️ 新会话失败', err) : noticeCard('🆕 新会话', `已在单聊最底部开了「${path.basename(v.dir)}」的新会话话题，进去发第一条消息即可开始`));
         return;
       }
-      case 'stop': update(noticeCard('⏹ 停止', this.stopCurrent())); return;
+      case 'stop': {
+        const cur = this.currentId();
+        update(noticeCard('⏹ 停止', cur ? this.stopRun(cur) : '当前没有选中的会话'));
+        return;
+      }
       case 'release': update(noticeCard('↩️ 交还电脑', this.release())); return;
       case 'choice': {
         if (!v.requestId || !v.label) return;
@@ -477,12 +556,21 @@ export class BridgeDaemon {
   private switchTo(id: string): object {
     if (!this.ensureRegistered(id)) return noticeCard('⚠️ 切换失败', '找不到这个会话的转录文件');
     const prev = this.currentId();
+    const wasFollowed = this.isFollowed(id); // 已在推进展的会话不重置偏移，免得漏推
     this.reg.setMeta(META_CURRENT, id);
     this.reg.setMeta(META_NEW_DIR, null);
     const row = this.reg.getSession(id)!;
     if (row.state === 'archived') this.reg.updateSession(id, { state: 'idle' });
-    if (!this.watching().includes(id)) this.syncOffset(id);
-    const lines = [`**${this.label(id)}**`, this.statusText(row) || '空闲，直接发消息即可继续'];
+    if (!wasFollowed) this.syncOffset(id);
+    const lines = this.summaryLines(row);
+    const hint = prev && prev !== id ? this.refreshHint(prev) : null;
+    if (hint) lines.push('---', hint);
+    return noticeCard('▶️ 已切换会话', lines.join('\n\n'));
+  }
+
+  // 会话名、状态、最近一轮对话（切换/开话题时展示）
+  private summaryLines(row: SessionRow): string[] {
+    const lines = [`**${this.label(row.sessionId)}**`, this.statusText(row) || '空闲，直接发消息即可继续'];
     const turns = readTailTurns(row.transcriptPath).filter(t => !(t.type === 'user' && isSyntheticText(t.text)));
     const lastUser = [...turns].reverse().find(t => t.type === 'user');
     const lastAsst = [...turns].reverse().find(t => t.type === 'assistant');
@@ -491,9 +579,55 @@ export class BridgeDaemon {
       if (lastUser) lines.push(`🧑 ${truncate(lastUser.text, 300)}`);
       if (lastAsst) lines.push(truncate(lastAsst.text, 1200));
     }
-    const hint = prev && prev !== id ? this.refreshHint(prev) : null;
-    if (hint) lines.push('---', hint);
-    return noticeCard('▶️ 已切换会话', lines.join('\n\n'));
+    return lines;
+  }
+
+  // 开话题：在单聊里发一张会话卡片当话题根，之后在这个话题里回复就发给这个会话，
+  // 它的输出/进度/审批也都回到话题里。已开过则「置底」：在最底部开个新话题（入口被聊天顶上去后找不到）。返回错误文案或 null
+  private async openTopic(id: string): Promise<string | null> {
+    if (!this.ensureRegistered(id)) return '找不到这个会话的转录文件';
+    const row = this.reg.getSession(id)!;
+    const prevRoot = row.topicRoot;
+    if (row.state === 'archived') this.reg.updateSession(id, { state: 'idle' });
+    if (!this.isFollowed(id)) this.syncOffset(id);
+    try {
+      const { messageId } = await this.feishu.sendCard(this.cfg.ownerOpenId, this.topicCard(row));
+      this.reg.setTopic(id, messageId);
+      // 话题置底：旧话题里留个指路，旧话题里回复仍然发给这个会话
+      if (prevRoot) this.send('topic moved', this.feishu.sendText(threadTarget(prevRoot), '⬇️ 话题已移到最新位置，之后的输出发到那边；这里回复仍然有效'));
+      // 立刻在话题里发第一条：卡片下面马上出现「回复」入口，之后的输出都在话题里，不点进去容易漏看
+      // 第一条带上最近一轮的一句话摘要（飞书会把话题最新回复当预览，长了反而看不出是什么事）
+      this.out(id, [this.recentBrief(row), '💬 在这里回复就是发给这个会话。发「交还」关闭话题'].filter(Boolean).join('\n\n'));
+      return null;
+    } catch (e) {
+      this.log(`topic root failed: ${(e as Error)?.message ?? e}`);
+      return '发送话题卡片失败，稍后再试';
+    }
+  }
+
+  // 话题根卡片：标题就是会话名，聊天列表/话题里一眼看出是哪个会话
+  // 最近一轮的简短摘要：提问一行、回答开头一小段
+  private recentBrief(row: SessionRow): string {
+    const turns = readTailTurns(row.transcriptPath).filter(t => !(t.type === 'user' && isSyntheticText(t.text)));
+    const lastUser = [...turns].reverse().find(t => t.type === 'user');
+    const lastAsst = [...turns].reverse().find(t => t.type === 'assistant');
+    const lines: string[] = [];
+    if (lastUser) lines.push(`🧑 ${oneLine(lastUser.text, 60)}`);
+    if (lastAsst) lines.push(`🤖 ${oneLine(lastAsst.text, 100)}`);
+    return lines.length ? `**上次聊到**\n${lines.join('\n')}` : '';
+  }
+
+  // 只放会话名和一行提示，保持短小：话题列表/聊天里一眼看出是哪件事；最近一轮的上下文放进话题里的第一条
+  private topicCard(row: SessionRow): object {
+    return noticeCard(this.topicTitle(row.sessionId), '👇 点下面的回复进入话题，在话题里发消息就是发给这个会话', false);
+  }
+
+  // 关闭话题：解绑，之后这个话题里的消息不再转给会话
+  private closeTopic(id: string): void {
+    const hint = this.refreshHint(id);
+    // 先在话题里回执，再解绑（out 按 topicRoot 决定发到哪里）
+    this.out(id, `🧵 话题已关闭，这里的消息不再发给会话（发「菜单」可重新开）\n\n${hint ?? '回电脑直接继续即可'}`);
+    this.reg.setTopic(id, null);
   }
 
   // 交还电脑：不再把飞书消息发给它，并提示回电脑如何刷新界面
@@ -506,10 +640,9 @@ export class BridgeDaemon {
     return `已交还：${this.label(cur)}\n\n${hint ?? '回电脑直接继续即可'}`;
   }
 
-  private stopCurrent(): string {
-    const cur = this.currentId();
-    const h = cur ? this.handles.get(cur) : undefined;
-    if (!h) return '当前会话没有飞书驱动的轮次';
+  private stopRun(id: string): string {
+    const h = this.handles.get(id);
+    if (!h) return '这个会话没有飞书驱动的轮次';
     h.stop();
     return '🛑 已请求终止当前轮次';
   }
@@ -520,7 +653,7 @@ export class BridgeDaemon {
     const row = this.reg.getSession(id);
     if (!title || !row) return null;
     if (this.desktop.lastUserEntrypoint(row.transcriptPath) === DESKTOP_ENTRYPOINT) return null;
-    return `💡 回电脑后，在桌面任意另一个会话里执行 \`/refresh-session ${title}\`，界面上就能看到飞书这几轮；`
+    return `💡 回电脑后，在桌面按 Ctrl+R 刷新，「${title}」里就能看到飞书这几轮；`
       + '不刷新直接在原会话发消息也能接上（记忆已同步，只是界面不显示）';
   }
 
@@ -564,7 +697,7 @@ export class BridgeDaemon {
       }, PERMISSION_TIMEOUT_MS);
       timer.unref?.();
       this.pendingPerms.set(requestId, { resolve, sessionId: req.sessionId, timer });
-      this.send('permission card', this.feishu.sendCard(this.cfg.ownerOpenId, card)
+      this.send('permission card', this.feishu.sendCard(this.to(req.sessionId), card)
         .then(({ messageId }) => { const p = this.pendingPerms.get(requestId); if (p) p.cardMessageId = messageId; }));
     });
   }
@@ -639,25 +772,35 @@ export class BridgeDaemon {
 
     this.reg.updateSession(sessionId, { state: 'bridge-running' });
     let lastStreamed = ''; // 已流式推送的最后一段正文，避免 result 重复推同样内容
+    // 工具调用实时刷到进度卡片；推出一段正文就收尾，之后的工具调用开新卡片
+    let progress: ProgressCard | null = null;
+    const endProgress = (ok: boolean) => { progress?.finish(ok); progress = null; };
 
     const handle = this.runFn(
       { sessionId, projectDir, isNew },
       prompt,
       {
         onAssistantText: t => {
+          endProgress(true);
           lastStreamed = t;
           this.out(sessionId, truncate(t));
         },
+        onToolUse: (name, input) => {
+          progress ??= new ProgressCard(this.feishu, this.to(sessionId), this.label(sessionId), this.log);
+          progress.add(describeTool(name, input));
+        },
         onResult: r => {
+          endProgress(r.ok);
           this.log(`result ${sessionId.slice(0, 8)}: ok=${r.ok} len=${r.text.length}`);
           if (r.ok && r.text && r.text === lastStreamed) return; // 正文刚推过，不重复
           const text = r.text || (r.ok ? '完成（无文字输出）' : '执行失败且无输出，常见原因：会话无法从项目目录恢复');
           this.out(sessionId, truncate(`${r.ok ? '✅' : '⚠️'} ${text}`));
         },
         onError: e => {
+          endProgress(false);
           this.log(`error ${sessionId.slice(0, 8)}: ${e.slice(0, 300)}`);
           const [summary, ...rest] = e.split('\n');
-          this.send('error card', this.feishu.sendCard(this.cfg.ownerOpenId,
+          this.send('error card', this.feishu.sendCard(this.to(sessionId),
             errorCard({ summary: `${this.label(sessionId)}\n${summary}`, stderrTail: rest.join('\n') })));
         },
       },
@@ -671,6 +814,7 @@ export class BridgeDaemon {
     }, RESPAWN_CHECK_MS);
     respawnTimer.unref?.();
     void handle.done.then(() => {
+      endProgress(false); // 被停止等没走到 result 的情况
       clearInterval(respawnTimer);
       this.handles.delete(sessionId);
       const cur = this.reg.getSession(sessionId);
@@ -708,7 +852,7 @@ export class BridgeDaemon {
   // ---- 维护 ----
 
   sweep(): void {
-    const keep = new Set([this.currentId(), ...this.watching()]);
+    const keep = new Set([this.currentId(), ...this.watching(), ...this.reg.topicSessionIds()]);
     for (const s of this.reg.listSessions(['local-active', 'idle'])) {
       if (!keep.has(s.sessionId) && this.now() - s.lastActivityAt > ARCHIVE_AFTER_MS) {
         this.reg.updateSession(s.sessionId, { state: 'archived' });
@@ -737,8 +881,9 @@ export class BridgeDaemon {
     if (kind === 'pinned') {
       pool = this.desktop.pinnedSessionIds().map(id => byId.get(id)).filter((f): f is TranscriptFile => !!f);
     } else {
-      // 没有任何真实对话的空白会话（新建/切换 tab 产生）不列出
-      pool = files.slice(0, RECENT_MAX).filter(f => this.titleOf(f) != null);
+      // 没有任何真实对话的空白会话（新建/切换 tab 产生）不列出；按最后一次对话时间排序
+      pool = files.slice(0, RECENT_MAX).filter(f => this.titleOf(f) != null)
+        .sort((a, b) => this.lastTalkAt(b) - this.lastTalkAt(a));
     }
     const start = kind === 'recent' ? page * PAGE_SIZE : 0;
     const slice = kind === 'recent' ? pool.slice(start, start + PAGE_SIZE) : pool;
@@ -749,10 +894,11 @@ export class BridgeDaemon {
       return {
         sessionId: f.sessionId,
         label: this.labelFor(f.sessionId, row, f),
-        ago: ago(this.now() - f.mtimeMs),
+        ago: ago(this.now() - this.lastTalkAt(f)),
         status: row ? this.statusText(row) : this.procStatus(f.sessionId),
         isCurrent: f.sessionId === cur,
         watched: watching.has(f.sessionId),
+        hasTopic: !!row?.topicRoot,
       };
     });
     return sessionListCard({ kind, items, page: kind === 'recent' ? page : 0, hasMore: kind === 'recent' && pool.length > start + PAGE_SIZE });
@@ -788,6 +934,15 @@ export class BridgeDaemon {
     return out.sort((a, b) => b.mtimeMs - a.mtimeMs);
   }
 
+  // 最后一次对话的时间（读转录尾部，按文件修改时间缓存）；读不到就退回文件修改时间
+  private lastTalkAt(f: TranscriptFile): number {
+    const c = this.turnAtCache.get(f.transcriptPath);
+    if (c && c.mtimeMs === f.mtimeMs) return c.at;
+    const at = Math.min(lastTurnAt(f.transcriptPath) ?? f.mtimeMs, f.mtimeMs);
+    this.turnAtCache.set(f.transcriptPath, { mtimeMs: f.mtimeMs, at });
+    return at;
+  }
+
   private deskIndex(): Map<string, string> {
     if (!this.deskCache || this.now() - this.deskCache.at > DESK_INDEX_TTL_MS) {
       this.deskCache = { at: this.now(), index: this.desktop.desktopIndex() };
@@ -805,6 +960,17 @@ export class BridgeDaemon {
   }
 
   private labelFor(id: string, row?: SessionRow, f?: TranscriptFile): string {
+    const { title, proj } = this.labelParts(id, row, f);
+    return proj ? `[${proj}] ${oneLine(title, 40)}` : oneLine(title, 40);
+  }
+
+  // 话题标题：事情放最前面，项目名放后面（话题列表会截断，前缀会把要紧的部分挤掉）
+  private topicTitle(id: string): string {
+    const { title, proj } = this.labelParts(id, this.reg.getSession(id));
+    return proj ? `${oneLine(title, 30)} · ${proj}` : oneLine(title, 30);
+  }
+
+  private labelParts(id: string, row?: SessionRow, f?: TranscriptFile): { title: string; proj: string } {
     const title = this.deskIndex().get(id)
       ?? (row && !isBadTitle(row.title) ? row.title : null)
       ?? (f ? this.titleOf(f) : null)
@@ -816,7 +982,7 @@ export class BridgeDaemon {
       const cwd = tp ? extractCwd(tp) : null;
       proj = cwd ? path.basename(cwd) : (tp ? path.basename(path.dirname(tp)).split('-').filter(Boolean).pop() ?? '' : '');
     }
-    return proj ? `[${proj}] ${oneLine(title, 40)}` : oneLine(title, 40);
+    return { title, proj };
   }
 
   private label(id: string): string {
@@ -848,8 +1014,16 @@ export class BridgeDaemon {
     this.send('text', this.feishu.sendText(this.cfg.ownerOpenId, t));
   }
 
-  // 会话相关的输出：顶部灰色标出是哪个会话，单聊里多个会话的消息才分得清
+  // 会话的发送目标：开了话题就回到话题里，否则直接发单聊
+  private to(sessionId: string): string {
+    const root = this.reg.getSession(sessionId)?.topicRoot;
+    return root ? threadTarget(root) : this.cfg.ownerOpenId;
+  }
+
+  // 会话相关的输出：单聊里顶部灰色标出是哪个会话（多个会话混在一起才分得清）；话题里不用标
   private out(sessionId: string, md: string): void {
-    this.send('out', this.feishu.sendMd(this.cfg.ownerOpenId, `<font color='grey'>${this.label(sessionId)}</font>\n${md}`));
+    const to = this.to(sessionId);
+    const body = to === this.cfg.ownerOpenId ? `<font color='grey'>${this.label(sessionId)}</font>\n${md}` : md;
+    this.send('out', this.feishu.sendMd(to, body));
   }
 }

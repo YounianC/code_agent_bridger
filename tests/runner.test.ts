@@ -5,9 +5,10 @@ import { runResume, type RunnerEvents } from '../src/runner.js';
 
 const fake = path.resolve('tests/helpers/fake-claude.cjs');
 const collect = () => {
-  const out = { texts: [] as string[], result: null as any, errors: [] as string[] };
+  const out = { texts: [] as string[], tools: [] as string[], result: null as any, errors: [] as string[] };
   const ev: RunnerEvents = {
     onAssistantText: t => out.texts.push(t),
+    onToolUse: (n, i) => out.tools.push(`${n}:${(i as any).command}`),
     onResult: r => { out.result = r; },
     onError: e => out.errors.push(e),
   };
@@ -24,6 +25,7 @@ test('parses stream-json into events', async () => {
   const h = runResume({ sessionId: 's1', projectDir: process.cwd() }, '继续', ev, opts());
   await h.done;
   expect(out.texts).toEqual(['我先看下代码。']);
+  expect(out.tools).toEqual(['Bash:npm test']);
   expect(out.result).toEqual({ ok: true, text: '修好了，测试全绿。' });
   expect(out.errors).toEqual([]);
 });

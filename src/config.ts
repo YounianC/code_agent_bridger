@@ -14,7 +14,7 @@ export interface BridgeConfig {
 
 export function defaultsFor(bridgeDir: string) {
   return {
-    port: 8747, maxConcurrent: 2,
+    port: 8747, maxConcurrent: 4, // 话题模式下多个会话并行
     projectsDir: path.join(os.homedir(), '.claude', 'projects'),
     claudeBin: 'claude', bridgeDir,
     queueWhenActive: false,

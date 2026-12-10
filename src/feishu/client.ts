@@ -1,5 +1,5 @@
 import * as Lark from '@larksuiteoapi/node-sdk';
-import type { CardAction, FeishuPort, IncomingMessage } from './port.js';
+import { THREAD_PREFIX, type CardAction, type FeishuPort, type IncomingMessage } from './port.js';
 
 // 从各类消息里提取文本：text 直接取；post（富文本/带图）拼接所有文本段；其余类型返回空串
 export function extractMessageText(messageType: string | undefined, contentJson: string | undefined): string {
@@ -17,6 +17,24 @@ export function extractMessageText(messageType: string | undefined, contentJson:
     }
     return typeof c.text === 'string' ? c.text : '';
   } catch { return ''; }
+}
+
+// 图片消息的 image_key；富文本（post）里夹带的图片也算
+export function extractImageKeys(messageType: string | undefined, contentJson: string | undefined): string[] {
+  try {
+    const c = JSON.parse(contentJson ?? '{}');
+    if (messageType === 'image') return typeof c.image_key === 'string' ? [c.image_key] : [];
+    if (messageType === 'post') {
+      const keys: string[] = [];
+      for (const line of c.content ?? []) {
+        for (const el of Array.isArray(line) ? line : []) {
+          if (el?.tag === 'img' && typeof el.image_key === 'string') keys.push(el.image_key);
+        }
+      }
+      return keys;
+    }
+  } catch { /* 坏 JSON */ }
+  return [];
 }
 
 export async function withRetry<T>(fn: () => Promise<T>, retries = 3, baseDelayMs = 500): Promise<T> {
@@ -50,6 +68,8 @@ export class FeishuClient implements FeishuPort {
           openId: data.sender?.sender_id?.open_id ?? '',
           text,
           messageId: msg.message_id ?? '',
+          rootId: msg.root_id || undefined,
+          imageKeys: extractImageKeys(msg.message_type, msg.content),
         };
         this.msgHandlers.forEach(h => h(m));
       },
@@ -66,18 +86,25 @@ export class FeishuClient implements FeishuPort {
     this.ws.start({ eventDispatcher });
   }
 
-  private async send(openId: string, msgType: string, content: object) {
-    const res: any = await withRetry(() => this.client.im.message.create({
-      params: { receive_id_type: 'open_id' },
-      data: { receive_id: openId, msg_type: msgType, content: JSON.stringify(content) },
-    }));
+  private async send(to: string, msgType: string, content: object) {
+    const body = { msg_type: msgType, content: JSON.stringify(content) };
+    const res: any = await withRetry(() => to.startsWith(THREAD_PREFIX)
+      // 话题：回复根消息并放进它的话题里
+      ? this.client.im.message.reply({
+          path: { message_id: to.slice(THREAD_PREFIX.length) },
+          data: { ...body, reply_in_thread: true },
+        })
+      : this.client.im.message.create({
+          params: { receive_id_type: 'open_id' },
+          data: { receive_id: to, ...body },
+        }));
     return { messageId: res.data.message_id as string };
   }
 
-  sendCard(openId: string, card: object) { return this.send(openId, 'interactive', card); }
-  sendText(openId: string, text: string) { return this.send(openId, 'text', { text }); }
+  sendCard(to: string, card: object) { return this.send(to, 'interactive', card); }
+  sendText(to: string, text: string) { return this.send(to, 'text', { text }); }
   // 用卡片 markdown 元素渲染（text 消息不解析 Markdown）
-  sendMd(openId: string, md: string) { return this.sendCard(openId, { elements: [{ tag: 'markdown', content: md }] }); }
+  sendMd(to: string, md: string) { return this.sendCard(to, { elements: [{ tag: 'markdown', content: md }] }); }
 
   async updateCard(messageId: string, card: object) {
     await withRetry(() => this.client.im.message.patch({
@@ -92,6 +119,15 @@ export class FeishuClient implements FeishuPort {
       path: { message_id: messageId },
       data: { reaction_type: { emoji_type: emoji } },
     });
+  }
+
+  async downloadImage(messageId: string, imageKey: string, destPath: string) {
+    // 需要应用开通 im:resource（获取与上传图片或文件资源）权限
+    const res: any = await withRetry(() => this.client.im.messageResource.get({
+      path: { message_id: messageId, file_key: imageKey },
+      params: { type: 'image' },
+    }));
+    await res.writeFile(destPath);
   }
 
   onMessage(h: (m: IncomingMessage) => void) { this.msgHandlers.push(h); }

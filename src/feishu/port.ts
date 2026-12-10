@@ -2,6 +2,10 @@ export interface IncomingMessage {
   openId: string;
   text: string;
   messageId: string;
+  /** 话题（线程）里的消息：话题根消息 id */
+  rootId?: string;
+  /** 图片消息 / 富文本里的图片 */
+  imageKeys?: string[];
 }
 
 export interface CardAction {
@@ -10,14 +14,19 @@ export interface CardAction {
   value: Record<string, string>;
 }
 
-// 单聊模式：所有消息都直接发到机器人与 owner 的单聊，不再使用线程回复
+// 发送目标 to：owner 的 open_id（单聊里直接发），或 threadTarget(根消息 id)（在该话题里回复）
+export const THREAD_PREFIX = 'thread:';
+export const threadTarget = (rootMessageId: string) => THREAD_PREFIX + rootMessageId;
+
 export interface FeishuPort {
   start(): Promise<void>;
-  sendCard(openId: string, card: object): Promise<{ messageId: string }>;
-  sendText(openId: string, text: string): Promise<{ messageId: string }>;
-  sendMd(openId: string, md: string): Promise<{ messageId: string }>;
+  sendCard(to: string, card: object): Promise<{ messageId: string }>;
+  sendText(to: string, text: string): Promise<{ messageId: string }>;
+  sendMd(to: string, md: string): Promise<{ messageId: string }>;
   updateCard(messageId: string, card: object): Promise<void>;
   addReaction(messageId: string, emoji: string): Promise<void>;
+  /** 下载用户发来的消息里的图片到本地文件 */
+  downloadImage(messageId: string, imageKey: string, destPath: string): Promise<void>;
   onMessage(h: (m: IncomingMessage) => void): void;
   onCardAction(h: (a: CardAction) => void): void;
 }

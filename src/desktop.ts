@@ -6,7 +6,7 @@
 // - 每个 claude 进程会写 ~/.claude/sessions/<pid>.json（sessionId / status / entrypoint），
 //   这是唯一可靠的「会话 → 进程」映射：新建会话的桌面进程参数里没有 --resume=<id>。
 // - 停掉空闲的桌面进程后，桌面再发消息会重新拉起并从转录加载完整历史；
-//   界面缓存则要靠「归档再恢复」刷新（~/.claude/skills/refresh-session）。
+//   界面缓存在桌面按 Ctrl+R 刷新即可。
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';

@@ -6,6 +6,7 @@ import path from 'node:path';
 
 export interface RunnerEvents {
   onAssistantText(text: string): void;
+  onToolUse?(name: string, input: Record<string, unknown>): void;
   onResult(r: { ok: boolean; text: string }): void;
   onError(err: string): void;
 }
@@ -74,6 +75,7 @@ export function runResume(
       if (j.type === 'assistant' && Array.isArray(j.message?.content)) {
         for (const b of j.message.content) {
           if (b.type === 'text' && b.text) ev.onAssistantText(b.text);
+          else if (b.type === 'tool_use' && b.name) ev.onToolUse?.(b.name, b.input ?? {});
         }
       } else if (j.type === 'result') {
         gotResult = true;
