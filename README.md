@@ -41,6 +41,18 @@
 
 整个过程大约 20 分钟，按下面的顺序做。飞书开放平台的配置有先后依赖（比如长连接要求本地客户端先连上），顺序打乱会卡住。
 
+> **让 AI 帮你装**：把下面这段贴给你的 Claude Code（或其他编码 AI）即可。飞书后台的操作和 App Secret 仍然需要你自己动手。
+>
+> ```text
+> 请按 https://github.com/YounianC/code_agent_bridger 的 README「安装与初始化」帮我安装这个工具，严格按步骤顺序执行。
+> 1. 先检查前置条件；克隆到 ~/Code/code_agent_bridger（已存在先问我），执行 npm install、npm run build、npm link。
+> 2. 飞书后台你操作不了：到第 2 步时，把 2.1 到 2.6 的全部操作（含权限 JSON、事件、回调、发布、配对）一次性整理成一份清单给我，不要拆成多轮，也不要让我中途额外发版。
+> 3. App Secret 是密钥：bridge setup 由我自己在终端里运行，你不要读取或打印它，也不要读 ~/.bridge/config.json。
+> 4. 运行 bridge install-hooks 前先备份 ~/.claude/settings.json。
+> 5. 配置 launchd 时用 README 里生成 plist 的命令，生成后给我看路径，确认后再 bootstrap。
+> 6. 最后验证：bridge status 里 paired 为 true，我在飞书发「菜单」能收到卡片；有问题按「常见问题」排查。
+> ```
+
 ### 0. 前置条件
 
 | 项 | 要求 | 检查方式 |
@@ -65,66 +77,66 @@ npm link        # 得到全局命令 bridge
 
 检查：执行 `bridge`，能看到用法提示 `用法: bridge <setup|install-hooks|start|status|logs>`。
 
-### 2. 创建飞书应用
+### 2. 飞书后台：一次配完，只发一次版
 
-在 [飞书开放平台](https://open.feishu.cn/app) 操作：
+飞书开放平台的操作集中在这一步，中间要切到终端跑两条命令。按顺序做完，**整个过程只需要发布一次版本**。
 
-1. **创建企业自建应用**，名称随意（比如「Claude 桥」）。
+**2.1 建应用**（[飞书开放平台](https://open.feishu.cn/app)）
+
+1. 创建**企业自建应用**，名称随意（比如「Claude 桥」）。
 2. **添加应用能力 → 机器人**。
-3. **权限管理**，开通下面这些权限：
+3. 在 **凭证与基础信息** 里复制 **App ID** 和 **App Secret**。
 
-   | 权限 | 用途 |
-   |---|---|
-   | `im:message`（获取与发送单聊、群组消息） | 发消息、回复话题、更新卡片 |
-   | `im:message.p2p_msg:readonly`（读取用户发给机器人的单聊消息） | 接收你发给机器人的消息 |
-   | `im:resource`（获取与上传图片或文件资源） | 下载你发来的图片 |
-   | `im:message.reactions:write_only`（发送、删除消息表情回复） | 给收到的消息加表情，表示已收到 |
+**2.2 权限：批量导入**
 
-4. **版本管理与发布 → 创建版本**：可用范围至少包含你自己，然后提交发布。企业设置了审核的话，要等管理员通过。
-5. 在 **凭证与基础信息** 里记下 **App ID** 和 **App Secret**。
+**权限管理 → 批量导入/导出权限 → 导入**，粘贴下面的 JSON，确认：
 
-> 这一步先**不要**配置事件订阅。长连接模式要求本地客户端已经连上，第 5 步再配。
+```json
+{
+  "scopes": {
+    "tenant": [
+      "im:message",
+      "im:message.p2p_msg:readonly",
+      "im:resource",
+      "im:message.reactions:write_only"
+    ],
+    "user": []
+  }
+}
+```
 
-### 3. 获取你在这个应用下的 open_id
+这 4 个权限分别用于：发消息和更新卡片、接收你发给机器人的单聊消息、下载你发来的图片、给收到的消息加表情回执。找不到批量导入入口的话，按名称逐个搜索开通，效果一样。
 
-open_id 是**按应用区分**的：同一个人在不同应用下的 open_id 不一样，不能用别的应用里查到的值。
-
-最简单的办法是用开放平台的 API 调试台：
-
-1. 打开 [API 调试台](https://open.feishu.cn/api-explorer)，左上角选中你刚建的应用。
-2. 找到 **通讯录 → 用户 → 通过手机号或邮箱获取用户 ID**（`contact/v3/users/batch_get_id`）。调试台提示缺权限的话，按提示给应用开通 `contact:user.id:readonly`（通过手机号或电子邮箱获取用户 ID），然后重新发布版本。
-3. 查询参数 `user_id_type` 设为 `open_id`，请求体里填你的企业邮箱，发送。
-4. 返回结果里 `ou_` 开头的字符串就是你的 open_id。
-
-> open_id 填错不会有任何报错：daemon 会静默丢弃不是 owner 发来的消息，表现为"机器人不理人"。
-
-### 4. 写入配置
+**2.3 切到终端：写配置、启动 daemon**
 
 ```bash
 bridge setup
 ```
 
-按提示输入 App ID、App Secret、open_id。配置保存在 `~/.bridge/config.json`（权限 600）。
-
-检查：飞书里收到机器人发的「✅ bridge 配置成功」卡片。没收到的话，一般是第 2 步的版本还没发布或没审核通过，或者 open_id 不对。
-
-### 5. 启动 daemon，配置事件订阅
-
-先在一个终端里前台启动，保持它运行：
+填 App ID 和 App Secret。问到 open_id 时**直接回车**，终端会显示一个 6 位**配对码**，记下来，2.6 要用。
 
 ```bash
 bridge start
 ```
 
-日志出现 `bridged 已启动` 后，回到飞书开放平台的 **事件与回调**：
+保持这个终端开着，日志出现 `bridged 已启动` 后回到飞书后台。下一步保存长连接设置时，平台会检查 daemon 是否已经连上，所以必须先启动。
 
-1. **事件配置**：订阅方式选 **使用长连接接收事件**，保存（这时平台会检查本地连接，所以 daemon 必须在运行）。然后添加事件 `im.message.receive_v1`（接收消息）。
-2. **回调配置**：订阅方式同样选 **长连接**，添加回调 `card.action.trigger`（卡片回传交互）。
-3. **再发布一个新版本**。事件和回调的改动要发布后才生效。
+**2.4 事件与回调**（同一个页面的两个标签页）
 
-检查：在飞书里找到这个机器人，单聊发「菜单」，能收到菜单卡片，点按钮有反应。
+1. **事件配置**：订阅方式选**使用长连接接收事件** → 保存 → 添加事件 `im.message.receive_v1`（接收消息）。
+2. **回调配置**：订阅方式选**使用长连接接收回调** → 保存 → 添加回调 `card.action.trigger`（卡片回传交互）。
 
-### 6. 安装 Claude Code hooks
+**2.5 发布（唯一一次）**
+
+**版本管理与发布 → 创建版本**，可用范围**只选你自己**，提交发布。企业设置了审核的话，要等管理员通过，状态变成「已发布」。
+
+**2.6 配对**
+
+在飞书里搜索这个机器人，单聊把 2.3 的 6 位配对码发给它。收到「✅ 配对成功」卡片后，这个机器人就只听你的。再发「菜单」，能收到菜单卡片，点按钮有反应，就说明全部配置好了。
+
+> 配对码只能用一次。配对前机器人不回复任何消息；配对后只认你一个人。需要换人时，重新运行 `bridge setup` 生成新的配对码，然后重启 daemon。
+
+### 3. 安装 Claude Code hooks
 
 ```bash
 bridge install-hooks
@@ -134,9 +146,9 @@ bridge install-hooks
 
 hooks 只对**之后新开的** Claude Code 会话生效（终端和桌面 App 都一样）。已经开着的会话靠转录文件监听兜底，只是收不到"等待授权"这类提醒。
 
-### 7. 设置开机自启（推荐）
+### 4. 设置开机自启（推荐）
 
-前台运行时关掉终端 daemon 就停了。用 launchd 托管后，登录自动启动，崩溃 10 秒内自动拉起。先在第 5 步的终端按 Ctrl+C 停掉前台 daemon，然后在仓库目录执行：
+前台运行时关掉终端 daemon 就停了。用 launchd 托管后，登录自动启动，崩溃 10 秒内自动拉起。先在 2.3 的终端按 Ctrl+C 停掉前台 daemon，然后在仓库目录执行：
 
 ```bash
 NODE_BIN=$(type -a node | awk '/ is \//{print $NF; exit}')
@@ -179,11 +191,12 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.younian.bridge.plist
 
 | 现象 | 排查方向 |
 |---|---|
-| 机器人完全不回复 | open_id 是否属于这个应用（第 3 步）；`bridge status` 看 daemon 是否在运行；事件订阅改完有没有重新发布版本 |
-| 保存长连接订阅时报错 | daemon 没在运行，先执行 `bridge start` |
+| 机器人完全不回复 | 还没配对：`bridge status` 里 `paired` 为 `false` 时，按 2.6 发配对码；daemon 没在运行；版本还没发布或没审核通过 |
+| 配对码发了没反应 | daemon 启动后才生效：确认 `bridge start` 在运行；发的必须是那 6 位数字本身，不带其他文字 |
+| 保存长连接订阅时提示未检测到连接 | daemon 没在运行，先执行 `bridge start`；如果 daemon 在运行仍然报错，先跳过 2.4 去发布一次版本，再回来配置事件与回调并再发布一次 |
 | 菜单卡片能出来，点按钮没反应 | 回调 `card.action.trigger` 没配置，或配置后没重新发布版本 |
 | 发图片后 Claude 看不到 | 缺少 `im:resource` 权限 |
-| launchd 下 daemon 起不来，或续跑报找不到 claude | 看 `/tmp/bridge.err.log`；多半是 plist 里的 node 或 claude 路径失效（比如 nvm 切换了版本），按第 7 步重新生成 plist |
+| launchd 下 daemon 起不来，或续跑报找不到 claude | 看 `/tmp/bridge.err.log`；多半是 plist 里的 node 或 claude 路径失效（比如 nvm 切换了版本），按第 4 步重新生成 plist |
 | `npm install` 编译 better-sqlite3 失败 | 安装 Xcode 命令行工具：`xcode-select --install` |
 
 ### 卸载

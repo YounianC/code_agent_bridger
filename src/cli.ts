@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { randomInt } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,9 +18,16 @@ async function setup() {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   const appId = (await rl.question('飞书 App ID: ')).trim();
   const appSecret = (await rl.question('飞书 App Secret: ')).trim();
-  const ownerOpenId = (await rl.question('你的 open_id (ou_...): ')).trim();
+  const ownerOpenId = (await rl.question('你的 open_id（ou_ 开头；不知道就直接回车，稍后用配对码绑定）: ')).trim();
   rl.close();
-  saveConfig({ appId, appSecret, ownerOpenId }, bridgeDir);
+  if (!ownerOpenId) {
+    const pairingCode = String(randomInt(100000, 1000000));
+    saveConfig({ appId, appSecret, ownerOpenId: '', pairingCode }, bridgeDir);
+    console.log(`配置已保存。配对码：${pairingCode}`);
+    console.log('等 bridge start 运行、飞书应用版本发布后，在飞书单聊里把这 6 位数字发给机器人，即完成绑定。');
+    return;
+  }
+  saveConfig({ appId, appSecret, ownerOpenId, pairingCode: '' }, bridgeDir);
   const feishu = new FeishuClient({ appId, appSecret });
   const { messageId } = await feishu.sendCard(ownerOpenId, {
     header: { title: { tag: 'plain_text', content: '✅ bridge 配置成功' }, template: 'green' },
@@ -56,6 +64,7 @@ async function start() {
   });
   await daemon.start();
   log(`bridged 已启动，端口 ${cfg.port}`);
+  if (!cfg.ownerOpenId) log(`尚未配对：在飞书单聊里给机器人发送配对码 ${cfg.pairingCode ?? '（缺失，请重新运行 bridge setup）'}`);
   process.on('SIGINT', async () => { await daemon.stop(); process.exit(0); });
   process.on('SIGTERM', async () => { await daemon.stop(); process.exit(0); });
 }

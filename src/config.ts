@@ -5,7 +5,9 @@ import path from 'node:path';
 export type PermissionMode = 'auto' | 'manual' | 'acceptEdits' | 'dontAsk' | 'bypassPermissions';
 
 export interface BridgeConfig {
-  appId: string; appSecret: string; ownerOpenId: string;
+  appId: string; appSecret: string;
+  ownerOpenId: string; // 空串表示还没配对
+  pairingCode?: string; // setup 未填 open_id 时生成；在飞书单聊里发这个码即绑定发送者为 owner，用后清空
   port: number; maxConcurrent: number;
   projectsDir: string; claudeBin: string; bridgeDir: string;
   queueWhenActive: boolean; // true 时本地活跃会话的飞书消息先排队；默认 false 直接投递

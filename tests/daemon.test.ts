@@ -53,19 +53,21 @@ const select = (id: string) => click({ action: 'switch', sessionId: id }, 'om_li
 const lastOf = (kind: string) => feishu.sent.filter(s => s.kind === kind).pop();
 const str = (x: unknown) => typeof x === 'string' ? x : JSON.stringify(x);
 
-function makeDaemon(overrides: { log?: (s: string) => void; desktop?: DesktopOps; titleFn?: (t: string) => Promise<string | null> } = {}) {
+function makeDaemon(overrides: { log?: (s: string) => void; desktop?: DesktopOps; titleFn?: (t: string) => Promise<string | null>; cfg?: Record<string, unknown> } = {}) {
+  const { cfg: cfgOverride, ...rest } = overrides;
   return new BridgeDaemon({
     cfg: {
       appId: 'a', appSecret: 's', ownerOpenId: 'ou_me', port: 18750, maxConcurrent: 2,
       projectsDir: path.join(dir, 'projects'), claudeBin: 'claude', bridgeDir: dir,
       queueWhenActive: false, permissionMode: 'auto',
+      ...cfgOverride,
     },
     registry: reg, feishu,
     probes: { isPidAlive: () => false, transcriptMtimeMs: () => clock.t - 60_000 },
     now: () => clock.t, runFn: fakeRun as any, mcpEntry: '/x/permission-mcp.js',
     desktop: noopDesktopOps, // 默认不碰真实的 ~/.claude/sessions
     titleFn: async () => null, // 不真的调 claude 起标题
-    ...overrides,
+    ...rest,
   });
 }
 
@@ -820,4 +822,32 @@ test('a session started in a topic gets a short generated title on its topic car
   expect(reg.getSession(id)!.title).toBe('排查WAF拦截');
   const last = feishu.sent.filter(s => s.kind === 'update' && s.target === root).pop()!;
   expect(last.content.header.title.content).toBe(`排查WAF拦截 · ${path.basename(realDir)}`);
+});
+
+// ---- 配对：setup 时不填 open_id，在飞书里发配对码绑定 owner ----
+
+test('unpaired daemon ignores messages until the pairing code arrives, then binds the sender', async () => {
+  daemon = makeDaemon({ cfg: { ownerOpenId: '', pairingCode: '482913' } });
+  await daemon.handleIncomingMessage({ openId: 'ou_x', text: '菜单', messageId: 'm1' });
+  expect(feishu.sent.length).toBe(0);
+
+  await daemon.handleIncomingMessage({ openId: 'ou_x', text: ' 482913 ', messageId: 'm2' });
+  const ok = lastOf('card')!;
+  expect(ok.target).toBe('ou_x');
+  expect(str(ok.content)).toContain('配对成功');
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+  expect(saved.ownerOpenId).toBe('ou_x');
+  expect(saved.pairingCode ?? '').toBe('');
+
+  await daemon.handleIncomingMessage({ openId: 'ou_x', text: '菜单', messageId: 'm3' });
+  expect(feishu.sent.filter(s => s.kind === 'card').length).toBe(2); // 配对成功卡 + 菜单
+  const n = feishu.sent.length;
+  await daemon.handleIncomingMessage({ openId: 'ou_other', text: '482913', messageId: 'm4' });
+  expect(feishu.sent.length).toBe(n); // 配对码用过即失效，别人再发也不理
+});
+
+test('paired daemon never re-pairs even if a pairing code is left in config', async () => {
+  daemon = makeDaemon({ cfg: { pairingCode: '111111' } });
+  await daemon.handleIncomingMessage({ openId: 'ou_other', text: '111111', messageId: 'm1' });
+  expect(feishu.sent.length).toBe(0);
 });

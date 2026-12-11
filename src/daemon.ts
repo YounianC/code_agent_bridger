@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { BridgeConfig } from './config.js';
+import { saveConfig, type BridgeConfig } from './config.js';
 import { Registry } from './db.js';
 import { threadTarget, type CardAction, type FeishuPort, type IncomingMessage } from './feishu/port.js';
 import {
@@ -129,6 +129,7 @@ export class BridgeDaemon {
         running: this.handles.size,
         pendingPermissions: this.pendingPerms.size,
         current: this.currentId(),
+        paired: !!this.cfg.ownerOpenId,
       }),
     });
     await this.server.listen(this.cfg.port);
@@ -337,6 +338,7 @@ export class BridgeDaemon {
 
   async handleIncomingMessage(m: IncomingMessage): Promise<void> {
     await this.settled();
+    if (!this.cfg.ownerOpenId) { this.tryPair(m); return; }
     if (m.openId !== this.cfg.ownerOpenId) return;
     const cmd = parseIncoming(m.text);
     if (cmd.kind === 'menu') { this.send('menu', this.feishu.sendCard(this.cfg.ownerOpenId, this.buildMenu())); return; }
@@ -385,6 +387,21 @@ export class BridgeDaemon {
         return;
       }
     }
+  }
+
+  // 还没有 owner：只认配对码，发对了就把发送者绑定为 owner 并写回配置；其他消息一律不回（不向陌生人暴露存在）
+  private tryPair(m: IncomingMessage): void {
+    const code = this.cfg.pairingCode;
+    if (!code || m.text.trim() !== code) {
+      this.log(`unpaired: ignored message from ${m.openId}`);
+      return;
+    }
+    this.cfg.ownerOpenId = m.openId;
+    this.cfg.pairingCode = '';
+    saveConfig({ ownerOpenId: m.openId, pairingCode: '' }, this.cfg.bridgeDir);
+    this.log(`paired with owner ${m.openId}`);
+    this.send('pair ok', this.feishu.sendCard(m.openId, noticeCard('✅ 配对成功',
+      '以后只有你能使用这个机器人。发「菜单」开始使用。')));
   }
 
   // 消息里的图片下载到本地，路径附在文字后面交给 Claude（它会用 Read 看图）。下载失败返回 null 并告知用户
