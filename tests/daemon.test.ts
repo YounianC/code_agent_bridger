@@ -851,3 +851,62 @@ test('paired daemon never re-pairs even if a pairing code is left in config', as
   await daemon.handleIncomingMessage({ openId: 'ou_other', text: '111111', messageId: 'm1' });
   expect(feishu.sent.length).toBe(0);
 });
+
+// ---- 卡片被飞书拒收时不能静默丢消息 ----
+
+test('when a markdown card is rejected, the output falls back to plain text and the reason is logged', async () => {
+  const logs: string[] = [];
+  daemon = makeDaemon({ log: s => logs.push(s) });
+  await startSession('s1', transcriptWith('x'));
+  await select('s1');
+  feishu.mdFails = true;
+  await msg('/status');
+  await tick();
+  const t = lastOf('text')!;
+  expect(str(t.content)).toContain('队列');
+  expect(logs.some(l => l.includes('code=230099'))).toBe(true);
+});
+
+// ---- 回复里提到本机图片：上传并作为图片消息发到飞书 ----
+
+test('image paths in a Claude reply are uploaded and sent as image messages after the text', async () => {
+  await startSession('s1', transcriptWith('x'));
+  await select('s1');
+  await msg('画张图');
+  const png = path.join(dir, 'out.png'); fs.writeFileSync(png, 'png');
+  const own = path.join(dir, 'images'); fs.mkdirSync(own, { recursive: true });
+  const echoed = path.join(own, 'om_9-1.png'); fs.writeFileSync(echoed, 'png');
+  runs[0].ev.onAssistantText(`生成好了：${png}
+你发来的截图是 ${echoed}`);
+  await new Promise(r => setTimeout(r, 450)); // 图片延迟 300ms 发出
+  expect(feishu.uploads).toEqual([png]); // 用户自己发来的图片不回传
+  const img = lastOf('image')!;
+  expect(img.content).toEqual({ image_key: 'img_1' });
+  expect(img.target).toBe('ou_me');
+});
+
+test('a failed image upload is reported without losing the text', async () => {
+  const logs: string[] = [];
+  daemon = makeDaemon({ log: s => logs.push(s) });
+  await startSession('s1', transcriptWith('x'));
+  await select('s1');
+  await msg('画张图');
+  const png = path.join(dir, 'out.png'); fs.writeFileSync(png, 'png');
+  feishu.uploadImage = async () => { throw new Error('HTTP 400 code=234001 bad image'); };
+  runs[0].ev.onAssistantText(`生成好了：${png}`);
+  await new Promise(r => setTimeout(r, 450)); // 图片延迟 300ms 发出
+  expect(str(lastOf('md')!.content)).toContain('生成好了');
+  expect(feishu.dump()).toContain('图片发送失败');
+  expect(logs.some(l => l.includes('code=234001'))).toBe(true);
+});
+
+test('images from a session that has a topic go into that topic, not the main chat', async () => {
+  await startSession('s2', transcript('s2', [userLine('写文档', { cwd: '/p/doc' })]), '/p/doc');
+  const root = await openTopic('s2');
+  await topicMsg(root, '画张图');
+  const png = path.join(dir, 'topic.png'); fs.writeFileSync(png, 'png');
+  runs.at(-1)!.ev.onAssistantText(`图在这：${png}`);
+  await new Promise(r => setTimeout(r, 450));
+  const img = lastOf('image')!;
+  expect(img.target).toBe(`thread:${root}`);
+});

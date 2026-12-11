@@ -16,6 +16,7 @@ import {
 import {
   extractCwd, extractFirstUserText, extractSummary, firstLineKey, lastTurnAt, readIncremental, readTailTurns,
 } from './transcript.js';
+import { findImagePaths } from './images.js';
 import { ProgressCard, describeTool } from './progress.js';
 import { runResume, type RunHandle } from './runner.js';
 import { startWatcher } from './watcher.js';
@@ -26,6 +27,7 @@ import {
 import type { HookEvent, PermissionDecision, SessionRow } from './types.js';
 
 const PERMISSION_TIMEOUT_MS = 1_800_000;
+const IMAGE_SEND_DELAY_MS = 300; // 图片排在正文之后
 const DESKTOP_BUSY_RETRY_MS = 15_000;  // 桌面上正在跑/刚有活动时，隔多久再试投递
 const RESPAWN_CHECK_MS = 5_000;        // 续跑期间检查桌面是否把进程拉回来的间隔
 const PUSH_DEBOUNCE_MS = 2_000;        // 本地活动推送的合并窗口
@@ -826,6 +828,7 @@ export class BridgeDaemon {
           endProgress(true);
           lastStreamed = t;
           this.out(sessionId, truncate(t));
+          this.sendImagesIn(sessionId, t);
         },
         onToolUse: (name, input) => {
           progress ??= new ProgressCard(this.feishu, this.to(sessionId), this.label(sessionId), this.log);
@@ -837,6 +840,7 @@ export class BridgeDaemon {
           if (r.ok && r.text && r.text === lastStreamed) return; // 正文刚推过，不重复
           const text = r.text || (r.ok ? '完成（无文字输出）' : '执行失败且无输出，常见原因：会话无法从项目目录恢复');
           this.out(sessionId, truncate(`${r.ok ? '✅' : '⚠️'} ${text}`));
+          this.sendImagesIn(sessionId, text);
         },
         onError: e => {
           endProgress(false);
@@ -1056,6 +1060,26 @@ export class BridgeDaemon {
     this.send('text', this.feishu.sendText(this.cfg.ownerOpenId, t));
   }
 
+  // 回复里提到的本机图片：上传后作为图片消息发出（用户自己发来的图片不回传）。
+  // 稍等片刻再发，让图片排在正文后面；失败时告知用户，正文不受影响
+  private sendImagesIn(sessionId: string, text: string): void {
+    const paths = findImagePaths(text, { excludeDirs: [path.join(this.cfg.bridgeDir, 'images')] });
+    if (!paths.length) return;
+    const to = this.to(sessionId);
+    void (async () => {
+      await new Promise(r => setTimeout(r, IMAGE_SEND_DELAY_MS));
+      for (const p of paths) {
+        try {
+          const key = await this.feishu.uploadImage(p);
+          await this.feishu.sendImage(to, key);
+        } catch (e) {
+          this.log(`send image ${p} failed: ${(e as Error)?.message ?? e}`);
+          this.send('image fail notice', this.feishu.sendText(to, `🖼️ 图片发送失败：${path.basename(p)}（需要飞书应用开通 im:resource 权限；详情见 bridge 日志）`));
+        }
+      }
+    })();
+  }
+
   // 会话的发送目标：开了话题就回到话题里，否则直接发单聊
   private to(sessionId: string): string {
     const root = this.reg.getSession(sessionId)?.topicRoot;
@@ -1066,6 +1090,10 @@ export class BridgeDaemon {
   private out(sessionId: string, md: string): void {
     const to = this.to(sessionId);
     const body = to === this.cfg.ownerOpenId ? `<font color='grey'>${this.label(sessionId)}</font>\n${md}` : md;
-    this.send('out', this.feishu.sendMd(to, body));
+    // 卡片被飞书拒收（内容不合法等）时退回纯文本：宁可显示原始 Markdown，也不能让回复静默消失
+    void this.feishu.sendMd(to, body).catch(e => {
+      this.log(`out card rejected, falling back to text: ${(e as Error)?.message ?? e}`);
+      this.send('out text fallback', this.feishu.sendText(to, md));
+    });
   }
 }
