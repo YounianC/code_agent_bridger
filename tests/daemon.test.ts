@@ -910,3 +910,117 @@ test('images from a session that has a topic go into that topic, not the main ch
   const img = lastOf('image')!;
   expect(img.target).toBe(`thread:${root}`);
 });
+
+// ---- 话题内菜单 / 停止 ----
+
+// s1 是当前会话，s2 在话题里；两个都在跑
+async function twoRunning() {
+  await startSession('s1', transcript('s1', [userLine('修 bug')]));
+  await startSession('s2', transcript('s2', [userLine('写文档')]));
+  await select('s1');
+  const root = await openTopic('s2');
+  await msg('跑测试');
+  await topicMsg(root, '补文档');
+  const run = (id: string) => runs.find(r => r.sessionId === id)!;
+  const stops = { s1: vi.spyOn(run('s1').handle, 'stop'), s2: vi.spyOn(run('s2').handle, 'stop') };
+  return { root, run, stops };
+}
+
+test('menu inside a topic is sent into the topic and shows only that session', async () => {
+  const { root } = await twoRunning();
+  await topicMsg(root, '菜单');
+  const card = lastOf('card')!;
+  expect(card.target).toBe(`thread:${root}`);
+  const s = str(card.content);
+  expect(s).toContain('写文档');
+  expect(s).not.toContain('修 bug');
+  expect(s).toContain('⏹ 停止');
+  expect(s).toContain('刷新状态');
+  expect(s).toContain('关闭话题');
+  expect(s).not.toContain('最近会话');
+  expect(s).not.toContain('立即投递'); // 没有排队
+});
+
+test('stop button in the topic menu stops the topic session, not the current one', async () => {
+  const { root, stops } = await twoRunning();
+  await topicMsg(root, '再补一段'); // 排队
+  await click({ action: 'topic-stop', root });
+  expect(stops.s2).toHaveBeenCalledTimes(1);
+  expect(stops.s1).not.toHaveBeenCalled();
+  const s = str(lastOf('update')!.content);
+  expect(s).toContain('已请求终止');
+  expect(s).toContain('1 条排队消息');
+  expect(s).not.toContain('⏹ 停止');
+});
+
+test('「停止」 typed in a topic stops only that session', async () => {
+  const { root, stops } = await twoRunning();
+  await topicMsg(root, '停止');
+  expect(stops.s2).toHaveBeenCalledTimes(1);
+  expect(stops.s1).not.toHaveBeenCalled();
+});
+
+test('「停止」 in a topic without a session never stops the current session', async () => {
+  const { stops } = await twoRunning();
+  await topicMsg('om_unbound', '停止');
+  expect(stops.s1).not.toHaveBeenCalled();
+  expect(lastOf('text')!.target).toBe('thread:om_unbound');
+  expect(str(lastOf('text')!.content)).toContain('没有绑定会话');
+});
+
+test('topic menu offers deliver-now for queued messages of an idle session', async () => {
+  await startSession('s2', transcript('s2', [userLine('写文档')]));
+  const root = await openTopic('s2');
+  reg.enqueue('s2', '排队的话', clock.t);
+  await click({ action: 'topic-menu', root });
+  const s = str(lastOf('update')!.content);
+  expect(s).toContain('立即投递');
+  expect(s).toContain('排队 1 条');
+  expect(s).not.toContain('⏹ 停止'); // 没在跑
+  await click({ action: 'topic-now', root });
+  expect(runs.map(r => r.prompt)).toEqual(['排队的话']);
+  expect(str(lastOf('update')!.content)).toContain('已投递');
+});
+
+test('close button in the topic menu unbinds the topic; later clicks on old cards say so', async () => {
+  const { root, stops } = await twoRunning();
+  await click({ action: 'topic-close', root });
+  expect(reg.getSession('s2')?.topicRoot).toBeNull();
+  expect(reg.getMeta('current')).toBe('s1');
+  expect(str(lastOf('update')!.content)).toContain('话题已关闭');
+  await click({ action: 'topic-stop', root });
+  expect(stops.s1).not.toHaveBeenCalled();
+  expect(str(lastOf('update')!.content)).toContain('话题已关闭');
+});
+
+test('menu in a new-session topic before its first message answers in the topic', async () => {
+  reg.setMeta('newTopic:om_new', '/p/app');
+  await topicMsg('om_new', '菜单');
+  expect(lastOf('card')!.target).toBe('thread:om_new');
+  expect(str(lastOf('card')!.content)).toContain('第一条消息');
+});
+
+test('main menu stop is bound to the session shown on the card', async () => {
+  const { stops } = await twoRunning();
+  await msg('菜单');
+  expect(str(lastOf('card')!.content)).toContain('"action":"stop","sessionId":"s1"');
+  await select('s2'); // 之后切走了
+  await click({ action: 'stop', sessionId: 's1' });
+  expect(stops.s1).toHaveBeenCalledTimes(1);
+  expect(stops.s2).not.toHaveBeenCalled();
+  expect(str(lastOf('update')!.content)).toContain('修 bug'); // 写明停的是哪个
+});
+
+test('stopping while an approval card is pending expires it, so the next message is not swallowed', async () => {
+  const { root, run } = await twoRunning();
+  const decision = daemon.handlePermissionRequest({ sessionId: 's2', toolName: 'Bash', input: { command: 'rm x' } });
+  await tick();
+  await topicMsg(root, '停止');
+  expect((await decision).behavior).toBe('deny');
+  expect(feishu.sent.some(s => s.kind === 'update' && str(s.content).includes('已停止'))).toBe(true);
+  await topicMsg(root, '换个方案');
+  run('s2').handle.finish();
+  await run('s2').handle.done;
+  await tick();
+  expect(runs.at(-1)!.prompt).toBe('换个方案');
+});

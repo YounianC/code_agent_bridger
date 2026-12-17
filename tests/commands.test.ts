@@ -18,3 +18,8 @@ test('menu and release keywords', () => {
   for (const t of ['交还', '/back', '/release', '交还电脑']) expect(parseIncoming(t)).toEqual({ kind: 'release' });
   expect(parseIncoming('菜单怎么改')).toEqual({ kind: 'text', text: '菜单怎么改' });
 });
+
+test('「停止」 is the same as /stop, but only as a whole message', () => {
+  for (const t of ['停止', ' 停止 ', '/停止']) expect(parseIncoming(t)).toEqual({ kind: 'stop' });
+  expect(parseIncoming('停止使用旧接口')).toEqual({ kind: 'text', text: '停止使用旧接口' });
+});

@@ -10,7 +10,7 @@ test('truncate at 2000 chars with marker', () => {
 });
 
 test('menuCard shows current session and navigation', () => {
-  const card = JSON.stringify(menuCard({ current: { label: '[app] 修复登录', status: '空闲' }, watching: ['[x] 看着的'] }));
+  const card = JSON.stringify(menuCard({ current: { sessionId: 's1', label: '[app] 修复登录', status: '空闲' }, watching: ['[x] 看着的'] }));
   expect(card).toContain('[app] 修复登录');
   expect(card).toContain('"action":"list"');
   expect(card).toContain('"action":"release"');

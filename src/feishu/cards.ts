@@ -22,7 +22,7 @@ const UPDATABLE = { update_multi: true, wide_screen_mode: true };
 
 // ---- 单聊交互：菜单 / 会话列表 / 选项目 ----
 
-export interface CurrentInfo { label: string; status: string }
+export interface CurrentInfo { sessionId: string; label: string; status: string }
 
 export function menuCard(p: { current: CurrentInfo | null; pendingNewDir?: string | null; watching: string[] }): object {
   const lines: string[] = [];
@@ -40,7 +40,29 @@ export function menuCard(p: { current: CurrentInfo | null; pendingNewDir?: strin
         btn('📌 置顶会话', { action: 'pinned' }),
         btn('🆕 新会话', { action: 'new' }),
         btn('↩️ 交还电脑', { action: 'release' }),
-        btn('⏹ 停止', { action: 'stop' }),
+        // 绑定卡片上显示的会话：之后切走了再点旧菜单，也不会停错
+        btn('⏹ 停止', { action: 'stop', ...(p.current ? { sessionId: p.current.sessionId } : {}) }),
+      ]),
+    ],
+  };
+}
+
+// 话题里的菜单：只放对这个话题的会话有意义的操作。按钮带话题根 id，点击时再解析会话（分叉跟随后仍然准确）
+export function topicMenuCard(p: {
+  root: string; title: string; status: string; notice?: string; canStop: boolean; canDeliver: boolean;
+}): object {
+  const b = (label: string, action: string, type?: string) => btn(label, { action, root: p.root }, type);
+  return {
+    config: UPDATABLE,
+    header: { title: { tag: 'plain_text', content: '🧵 会话菜单' }, template: 'blue' },
+    elements: [
+      ...(p.notice ? [md(`**${p.notice}**`)] : []),
+      md(`**本话题会话**：${p.title}\n${p.status}`),
+      ...rows2([
+        ...(p.canStop ? [b('⏹ 停止', 'topic-stop', 'danger')] : []),
+        ...(p.canDeliver ? [b('⚡ 立即投递', 'topic-now', 'primary')] : []),
+        b('🔄 刷新状态', 'topic-menu'),
+        b('🧵 关闭话题', 'topic-close'),
       ]),
     ],
   };

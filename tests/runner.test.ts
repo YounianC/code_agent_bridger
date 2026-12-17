@@ -78,3 +78,24 @@ test('auto mode passes native --permission-mode auto and keeps the permission pr
   expect(joined).not.toContain('--allowedTools');
   expect(joined).toContain('--permission-prompt-tool mcp__bridge__approve'); // 选择卡片仍可用
 });
+
+test('manual stop ends the run without reporting an error', async () => {
+  const { out, ev } = collect();
+  const h = runResume({ sessionId: 's1', projectDir: process.cwd() }, 'x', ev, opts({ FAKE_MODE: 'hang' }));
+  h.stop();
+  await h.done;
+  expect(out.errors).toEqual([]);
+}, 10_000);
+
+test('a failure result emitted because of a manual stop is not reported', async () => {
+  const { out, ev } = collect();
+  let ready!: () => void;
+  const started = new Promise<void>(r => { ready = r; });
+  const h = runResume({ sessionId: 's1', projectDir: process.cwd() }, 'x',
+    { ...ev, onAssistantText: () => ready() }, opts({ FAKE_MODE: 'term-result' }));
+  await started;
+  h.stop();
+  await h.done;
+  expect(out.result).toBeNull();
+  expect(out.errors).toEqual([]);
+}, 10_000);

@@ -13,4 +13,9 @@ if (mode === 'ok') {
   process.exit(1);
 } else if (mode === 'hang') {
   setInterval(() => {}, 1000); // 挂住等超时
+} else if (mode === 'term-result') {
+  // 收到 SIGTERM 时先吐一条失败 result 再退出
+  process.on('SIGTERM', () => { line({ type: 'result', subtype: 'error_during_execution' }); process.exit(143); });
+  line({ type: 'assistant', message: { content: [{ type: 'text', text: 'ready' }] } });
+  setInterval(() => {}, 1000);
 }

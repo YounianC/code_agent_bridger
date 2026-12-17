@@ -5,7 +5,7 @@ import { saveConfig, type BridgeConfig } from './config.js';
 import { Registry } from './db.js';
 import { threadTarget, type CardAction, type FeishuPort, type IncomingMessage } from './feishu/port.js';
 import {
-  choiceCard, decisionCard, errorCard, menuCard, noticeCard, projectPickCard, resolvedCard,
+  choiceCard, decisionCard, errorCard, menuCard, noticeCard, topicMenuCard, projectPickCard, resolvedCard,
   sessionListCard, truncate, type SessionItem,
 } from './feishu/cards.js';
 import { parseIncoming } from './feishu/commands.js';
@@ -343,10 +343,15 @@ export class BridgeDaemon {
     if (!this.cfg.ownerOpenId) { this.tryPair(m); return; }
     if (m.openId !== this.cfg.ownerOpenId) return;
     const cmd = parseIncoming(m.text);
-    if (cmd.kind === 'menu') { this.send('menu', this.feishu.sendCard(this.cfg.ownerOpenId, this.buildMenu())); return; }
 
     // 在某个会话的话题里发的消息：发给那个会话，不看「当前会话」
     const topic = m.rootId ? this.reg.getSessionByTopic(m.rootId) : undefined;
+    if (cmd.kind === 'menu') { this.sendMenu(m.rootId, topic); return; }
+    if (cmd.kind === 'stop' && m.rootId && !topic) {
+      // 不能落到「当前会话」上：用户想停的是这个话题，停掉别的会话就错了
+      this.send('stop in unbound topic', this.feishu.sendText(threadTarget(m.rootId), '这个话题没有绑定会话，没有可停止的轮次'));
+      return;
+    }
     if (topic && cmd.kind === 'release') { this.closeTopic(topic.sessionId); return; }
     if (cmd.kind === 'release') { this.text(this.release()); return; }
 
@@ -532,8 +537,16 @@ export class BridgeDaemon {
         return;
       }
       case 'stop': {
-        const cur = this.currentId();
-        update(noticeCard('⏹ 停止', cur ? this.stopRun(cur) : '当前没有选中的会话'));
+        const id = v.sessionId ?? this.currentId(); // 旧版卡片没带 sessionId
+        update(noticeCard('⏹ 停止', id ? `**${this.label(id)}**\n${this.stopRun(id)}` : '当前没有选中的会话'));
+        return;
+      }
+      case 'topic-menu':
+      case 'topic-stop':
+      case 'topic-now':
+      case 'topic-close': {
+        if (!v.root) return;
+        update(await this.topicMenuAction(v.action, v.root));
         return;
       }
       case 'release': update(noticeCard('↩️ 交还电脑', this.release())); return;
@@ -666,7 +679,65 @@ export class BridgeDaemon {
     const h = this.handles.get(id);
     if (!h) return '这个会话没有飞书驱动的轮次';
     h.stop();
-    return '🛑 已请求终止当前轮次';
+    this.expirePending(id);
+    const q = this.reg.queueLength(id);
+    return '🛑 已请求终止当前轮次' + (q ? `，${q} 条排队消息会在停止后自动执行` : '');
+  }
+
+  // 轮次被停掉后，它挂着的选择/审批卡片不再有人等；不清掉的话，用户接着发的新指令会被当成卡片的回答吞掉
+  private expirePending(sessionId: string): void {
+    for (const [requestId, p] of [...this.pendingPerms]) {
+      if (p.sessionId !== sessionId) continue;
+      this.resolvePermission(requestId, { behavior: 'deny', message: '用户已停止当前轮次' });
+      if (p.cardMessageId) {
+        this.send('pending card stopped', this.feishu.updateCard(p.cardMessageId, resolvedCard({ title: '🛑 轮次已停止', ok: false })));
+      }
+    }
+  }
+
+  // ---- 话题内菜单 ----
+
+  // 在会话话题里发「菜单」就回在话题里，只管这个会话；其余情况发单聊主菜单
+  private sendMenu(rootId?: string, topic?: SessionRow): void {
+    if (rootId && topic) {
+      this.send('topic menu', this.feishu.sendCard(threadTarget(rootId), this.buildTopicMenu(rootId, topic)));
+    } else if (rootId && this.reg.getMeta(metaNewTopic(rootId))) {
+      this.send('topic menu', this.feishu.sendCard(threadTarget(rootId),
+        noticeCard('🧵 会话菜单', '会话还没开始，在这里发第一条消息即可开始', false)));
+    } else {
+      this.send('menu', this.feishu.sendCard(this.cfg.ownerOpenId, this.buildMenu()));
+    }
+  }
+
+  private buildTopicMenu(root: string, row: SessionRow, notice?: string, stopping = false): object {
+    const id = row.sessionId;
+    const running = this.handles.has(id);
+    const q = this.reg.queueLength(id);
+    const status = !running ? this.statusText(row) || '空闲'
+      : [stopping ? '🛑 停止中' : '⚙️ 飞书运行中', q ? `📥 排队 ${q} 条` : ''].filter(Boolean).join(' · ');
+    return topicMenuCard({
+      root, title: this.topicTitle(id), status, notice,
+      canStop: running && !stopping, canDeliver: !running && q > 0,
+    });
+  }
+
+  private async topicMenuAction(action: string, root: string): Promise<object> {
+    const closed = noticeCard('🧵 话题已关闭', '这里的消息不再发给会话。在单聊里发「菜单」可重新开话题', false);
+    const row = this.reg.getSessionByTopic(root);
+    if (!row) return closed;
+    const id = row.sessionId;
+    if (action === 'topic-close') { this.closeTopic(id); return closed; }
+    if (action === 'topic-stop') return this.buildTopicMenu(root, row, this.stopRun(id), true);
+    if (action === 'topic-now') {
+      const empty = this.reg.queueLength(id) === 0;
+      const started = !empty && await this.tryDeliver(id, true);
+      const notice = started ? '⚡ 已投递'
+        : empty ? '没有排队的消息'
+        : this.blocked.get(id) === 'desktop-busy' ? '🖥️ 会话正在电脑上运行，跑完后自动投递'
+        : '⏳ 暂时无法投递（并发已满或正在启动），空闲后自动投递';
+      return this.buildTopicMenu(root, this.reg.getSession(id) ?? row, notice);
+    }
+    return this.buildTopicMenu(root, row);
   }
 
   // 桌面会话最后一次用户输入来自飞书时，回电脑需要刷新界面才看得到
@@ -912,7 +983,7 @@ export class BridgeDaemon {
     const cur = this.currentId();
     const row = cur ? this.reg.getSession(cur) : undefined;
     const card = menuCard({
-      current: row ? { label: this.label(row.sessionId), status: this.statusText(row) || '空闲' } : null,
+      current: row ? { sessionId: row.sessionId, label: this.label(row.sessionId), status: this.statusText(row) || '空闲' } : null,
       pendingNewDir: this.reg.getMeta(META_NEW_DIR),
       watching: this.watching().filter(id => id !== cur).map(id => this.label(id)),
     }) as any;

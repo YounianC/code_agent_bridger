@@ -49,6 +49,7 @@ export function runResume(
   let stderr = '';
   let gotResult = false;
   let timedOut = false;
+  let stopped = false; // 用户主动停止：随之而来的失败 result / 非零退出码不算错误
   let remaining = timeoutMs;
   let deadline = Date.now() + timeoutMs;
   let timer: NodeJS.Timeout | null = null;
@@ -79,7 +80,9 @@ export function runResume(
         }
       } else if (j.type === 'result') {
         gotResult = true;
-        ev.onResult({ ok: j.subtype === 'success', text: j.result ?? j.error ?? '' });
+        const ok = j.subtype === 'success';
+        if (stopped && !ok) continue;
+        ev.onResult({ ok, text: j.result ?? j.error ?? '' });
       }
     }
   });
@@ -103,12 +106,12 @@ export function runResume(
     if (settled) return; settled = true;
     cleanup();
     if (timedOut) ev.onError(`轮次超时（${Math.round(timeoutMs / 60000)} 分钟），已终止`);
-    else if (code !== 0 && !gotResult) ev.onError(`claude 退出码 ${code}\n${stderr.slice(-800)}`);
+    else if (code !== 0 && !gotResult && !stopped) ev.onError(`claude 退出码 ${code}\n${stderr.slice(-800)}`);
     resolveDone();
   });
 
   return {
-    stop: kill,
+    stop() { stopped = true; kill(); },
     pauseTimeout() { if (timer) { clearTimeout(timer); timer = null; remaining = Math.max(0, deadline - Date.now()); } },
     resumeTimeout() { if (!timer) startTimer(); },
     done,
