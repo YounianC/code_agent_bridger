@@ -182,6 +182,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.younian.bridge.plist
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `permissionMode` | `auto` | 飞书驱动的轮次用什么权限模式，原样传给 `claude --permission-mode`。可选 `auto`、`manual`、`acceptEdits`、`dontAsk`、`bypassPermissions` |
+| `chrome` | `true` | 给 claude 加 `--chrome`，飞书驱动的轮次可以用 Claude in Chrome 操作浏览器（需在 Chrome / Edge 装好扩展并登录）。设为 `false` 不加载浏览器工具 |
 | `maxConcurrent` | `4` | 同时运行的会话数上限 |
 | `queueWhenActive` | `false` | 设为 `true` 时，电脑上正活跃的会话收到的飞书消息先排队，不直接投递 |
 | `port` | `8747` | 本地 HTTP 端口（只监听 127.0.0.1），被占用时改这里 |

@@ -79,6 +79,22 @@ test('auto mode passes native --permission-mode auto and keeps the permission pr
   expect(joined).toContain('--permission-prompt-tool mcp__bridge__approve'); // 选择卡片仍可用
 });
 
+test('chrome defaults on and can be turned off', async () => {
+  let capturedArgs: string[] = [];
+  const spawnFn = ((cmd: string, args: string[], o: any) => {
+    capturedArgs = args;
+    return spawn(fake, [], { ...o, env: { ...process.env } });
+  }) as any;
+  await runResume({ sessionId: 's1', projectDir: process.cwd() }, 'x',
+    collect().ev,
+    { claudeBin: fake, bridgePort: 8747, mcpEntry: '/x/m.js', spawnFn }).done;
+  expect(capturedArgs).toContain('--chrome');
+  await runResume({ sessionId: 's1', projectDir: process.cwd() }, 'x',
+    collect().ev,
+    { claudeBin: fake, bridgePort: 8747, mcpEntry: '/x/m.js', chrome: false, spawnFn }).done;
+  expect(capturedArgs).not.toContain('--chrome');
+});
+
 test('manual stop ends the run without reporting an error', async () => {
   const { out, ev } = collect();
   const h = runResume({ sessionId: 's1', projectDir: process.cwd() }, 'x', ev, opts({ FAKE_MODE: 'hang' }));

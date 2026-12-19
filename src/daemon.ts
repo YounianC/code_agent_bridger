@@ -921,7 +921,7 @@ export class BridgeDaemon {
             errorCard({ summary: `${this.label(sessionId)}\n${summary}`, stderrTail: rest.join('\n') })));
         },
       },
-      { claudeBin: this.cfg.claudeBin, bridgePort: this.cfg.port, mcpEntry: this.mcpEntry, permissionMode: this.cfg.permissionMode },
+      { claudeBin: this.cfg.claudeBin, bridgePort: this.cfg.port, mcpEntry: this.mcpEntry, permissionMode: this.cfg.permissionMode, chrome: this.cfg.chrome },
     );
     this.handles.set(sessionId, handle);
     // 续跑期间桌面可能把进程拉回来（用户点开了会话），空闲就再停掉，免得它加载写了一半的历史

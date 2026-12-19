@@ -12,6 +12,7 @@ export interface BridgeConfig {
   projectsDir: string; claudeBin: string; bridgeDir: string;
   queueWhenActive: boolean; // true 时本地活跃会话的飞书消息先排队；默认 false 直接投递
   permissionMode: PermissionMode; // headless 续跑的权限模式，原样传给 claude --permission-mode
+  chrome: boolean; // true 时给 claude 加 --chrome，接入 Claude in Chrome 浏览器扩展
 }
 
 export function defaultsFor(bridgeDir: string) {
@@ -21,6 +22,7 @@ export function defaultsFor(bridgeDir: string) {
     claudeBin: 'claude', bridgeDir,
     queueWhenActive: false,
     permissionMode: 'auto' as const, // CLI 原生 auto，对齐 GUI
+    chrome: true, // headless 默认不加载浏览器工具，需显式 --chrome
   };
 }
 

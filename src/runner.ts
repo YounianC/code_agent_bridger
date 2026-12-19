@@ -17,6 +17,7 @@ export interface RunnerOpts {
   claudeBin: string; bridgePort: number; mcpEntry: string;
   timeoutMs?: number; spawnFn?: typeof nodeSpawn;
   permissionMode?: PermissionMode;
+  chrome?: boolean; // 默认 true
 }
 
 export function runResume(
@@ -44,6 +45,8 @@ export function runResume(
   // 直接用 CLI 原生权限模式（auto = 与 GUI 一致的分类器放行）；仍需人工的请求
   // 与 AskUserQuestion 经 --permission-prompt-tool 变成飞书卡片
   args.push('--permission-mode', opts.permissionMode ?? 'auto');
+  // headless（-p）下 /chrome 不可用，只能靠 --chrome 接入 Claude in Chrome；浏览器工具按需加载，不用不占上下文
+  if (opts.chrome ?? true) args.push('--chrome');
   const child = spawnFn(opts.claudeBin, args, { cwd: session.projectDir, stdio: ['ignore', 'pipe', 'pipe'] });
 
   let stderr = '';
