@@ -33,3 +33,15 @@ test('POST /hook dispatches, /permission/request blocks until decision, GET /sta
 
   expect(await (await fetch(`${base}/status`)).json()).toEqual({ ok: true });
 });
+
+test('GET /web/login-link returns the local login link, 404 when unavailable', async () => {
+  let link: string | null = 'http://127.0.0.1:8748/#/login?t=abc';
+  server = new BridgeServer({
+    onHookEvent: () => {}, onPermissionRequest: async () => ({ behavior: 'allow' }), getStatus: () => ({}),
+    getLoginLink: () => link,
+  });
+  await server.listen(18752);
+  expect(await (await fetch('http://127.0.0.1:18752/web/login-link')).json()).toEqual({ url: link });
+  link = null;
+  expect((await fetch('http://127.0.0.1:18752/web/login-link')).status).toBe(404);
+});

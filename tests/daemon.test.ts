@@ -53,7 +53,7 @@ const select = (id: string) => click({ action: 'switch', sessionId: id }, 'om_li
 const lastOf = (kind: string) => feishu.sent.filter(s => s.kind === kind).pop();
 const str = (x: unknown) => typeof x === 'string' ? x : JSON.stringify(x);
 
-function makeDaemon(overrides: { log?: (s: string) => void; desktop?: DesktopOps; titleFn?: (t: string) => Promise<string | null>; cfg?: Record<string, unknown>; permissionCardDelayMs?: number } = {}) {
+function makeDaemon(overrides: { log?: (s: string) => void; desktop?: DesktopOps; titleFn?: (t: string) => Promise<string | null>; cfg?: Record<string, unknown>; permissionCardDelayMs?: number; loginLink?: () => string | null } = {}) {
   const { cfg: cfgOverride, ...rest } = overrides;
   return new BridgeDaemon({
     cfg: {
@@ -1295,4 +1295,13 @@ test('a new device login is announced in Feishu; webBackend exposes the web oper
   const b = daemon.webBackend();
   expect(b.listSessions().recent).toEqual([]);
   expect(b.stop('nope')).toContain('没有');
+});
+
+test('「网页」 replies with a one-time login card; without publicUrl it explains how to set it up', async () => {
+  await msg('网页');
+  expect(feishu.dump()).toContain('publicUrl');
+  daemon = makeDaemon({ cfg: { publicUrl: 'https://b.example.com' }, loginLink: () => 'https://b.example.com/#/login?t=abc' });
+  await msg('/web');
+  expect(str(lastOf('card')!.content)).toContain('https://b.example.com/#/login?t=abc');
+  expect(runs.length).toBe(0); // 不会被当成发给会话的消息
 });

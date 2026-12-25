@@ -119,6 +119,18 @@ export function noticeCard(title: string, body: string, back = true): object {
   };
 }
 
+// 手机网页的一次性登录链接。链接也用文字给出：飞书内置浏览器和系统浏览器的登录态不通，方便复制到浏览器里打开
+export function webLinkCard(url: string): object {
+  return {
+    header: { title: { tag: 'plain_text', content: '📱 手机网页登录' }, template: 'blue' },
+    elements: [
+      md('点按钮登录这台设备。链接 5 分钟内有效，只能使用一次；登录后 30 天内免登录。'),
+      { tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: '登录此设备' }, type: 'primary', url }] },
+      md(`<font color='grey'>想加到主屏幕或在系统浏览器里用：复制下面的链接到浏览器打开。\n${url}</font>`),
+    ],
+  };
+}
+
 // ---- 审批 / 选择 ----
 
 export function decisionCard(p: { requestId: string; toolName: string; inputPreview: string; sessionId: string; label?: string }): object {

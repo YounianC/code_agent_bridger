@@ -6,7 +6,7 @@ import { Registry } from './db.js';
 import { threadTarget, type CardAction, type FeishuPort, type IncomingMessage } from './feishu/port.js';
 import {
   choiceCard, decisionCard, errorCard, menuCard, noticeCard, topicMenuCard, projectPickCard, resolvedCard,
-  sessionListCard, truncate, type ChoiceOption, type SessionItem,
+  sessionListCard, truncate, webLinkCard, type ChoiceOption, type SessionItem,
 } from './feishu/cards.js';
 import { parseIncoming } from './feishu/commands.js';
 import { BridgeServer } from './hooks/endpoint.js';
@@ -70,6 +70,8 @@ export interface DaemonDeps {
   desktop?: DesktopOps;
   titleFn?: TitleFn; // 飞书新开会话的标题生成，默认调 claude haiku
   permissionCardDelayMs?: number;
+  loginLink?: () => string | null;      // 公网登录链接，飞书「网页」命令用
+  localLoginLink?: () => string | null; // 本机登录链接，bridge web-link 用
 }
 
 export class BridgeDaemon {
@@ -95,6 +97,8 @@ export class BridgeDaemon {
   private desktop: DesktopOps;
   private titleFn: TitleFn;
   private permissionCardDelayMs: number;
+  private loginLink?: () => string | null;
+  private localLoginLink?: () => string | null;
   private starting = new Set<string>();                 // tryDeliver 异步准备中的会话，防并发重复启动
   private blocked = new Map<string, 'desktop-busy'>();  // 最近一次未能投递的原因（用于给飞书提示）
   private retryTimers = new Map<string, NodeJS.Timeout>();
@@ -115,6 +119,7 @@ export class BridgeDaemon {
     this.desktop = d.desktop ?? realDesktopOps();
     this.titleFn = d.titleFn ?? claudeTitleFn(d.cfg.claudeBin);
     this.permissionCardDelayMs = d.permissionCardDelayMs ?? PERMISSION_CARD_DELAY_MS;
+    this.loginLink = d.loginLink; this.localLoginLink = d.localLoginLink;
     this.catalog = new SessionCatalog({ projectsDir: d.cfg.projectsDir, reg: d.registry, desktop: this.desktop, now: this.now });
     this.feishu.onMessage(m => { void this.handleIncomingMessage(m); });
     this.feishu.onCardAction(a => { void this.handleCardAction(a); });
@@ -127,6 +132,7 @@ export class BridgeDaemon {
     this.server = new BridgeServer({
       onHookEvent: ev => this.handleHookEvent(ev),
       onPermissionRequest: req => this.handlePermissionRequest(req),
+      getLoginLink: () => this.localLoginLink?.() ?? null,
       getStatus: () => ({
         sessions: this.reg.listSessions().length,
         running: this.handles.size,
@@ -377,6 +383,7 @@ export class BridgeDaemon {
     // 在某个会话的话题里发的消息：发给那个会话，不看「当前会话」
     const topic = m.rootId ? this.reg.getSessionByTopic(m.rootId) : undefined;
     if (cmd.kind === 'menu') { this.sendMenu(m.rootId, topic); return; }
+    if (cmd.kind === 'web') { this.sendWebLink(); return; }
     if (cmd.kind === 'stop' && m.rootId && !topic) {
       // 不能落到「当前会话」上：用户想停的是这个话题，停掉别的会话就错了
       this.send('stop in unbound topic', this.feishu.sendText(threadTarget(m.rootId), '这个话题没有绑定会话，没有可停止的轮次'));
@@ -439,6 +446,18 @@ export class BridgeDaemon {
     this.log(`paired with owner ${m.openId}`);
     this.send('pair ok', this.feishu.sendCard(m.openId, noticeCard('✅ 配对成功',
       '以后只有你能使用这个机器人。发「菜单」开始使用。')));
+  }
+
+  // 「网页」：发一张带一次性登录链接的卡片
+  private sendWebLink(): void {
+    const link = this.cfg.publicUrl ? this.loginLink?.() ?? null : null;
+    if (!link) {
+      this.text('还没有配置手机网页的公网地址。\n'
+        + `在 ~/.bridge/config.json 里把 publicUrl 设成隧道地址（隧道指向 127.0.0.1:${this.cfg.webPort ?? 8748}），重启 daemon 后再发「网页」。\n`
+        + '步骤见 README「手机网页」。');
+      return;
+    }
+    this.send('web link', this.feishu.sendCard(this.cfg.ownerOpenId, webLinkCard(link)));
   }
 
   // 消息里的图片下载到本地，路径附在文字后面交给 Claude（它会用 Read 看图）。下载失败返回 null 并告知用户

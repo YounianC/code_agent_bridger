@@ -5,6 +5,7 @@ export interface EndpointHandlers {
   onHookEvent(ev: HookEvent): void;
   onPermissionRequest(req: { sessionId: string; toolName: string; input: unknown }): Promise<PermissionDecision>;
   getStatus(): object;
+  getLoginLink?(): string | null;
 }
 
 function readBody(req: http.IncomingMessage): Promise<string> {
@@ -26,6 +27,11 @@ export class BridgeServer {
           res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(decision));
         } else if (req.method === 'GET' && req.url === '/status') {
           res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(this.handlers.getStatus()));
+        } else if (req.method === 'GET' && req.url === '/web/login-link') {
+          // 只有本机能访问这个端口，本来就是受信任的：给本机调试发一个登录链接
+          const url = this.handlers.getLoginLink?.() ?? null;
+          if (url) res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ url }));
+          else res.writeHead(404).end();
         } else {
           res.writeHead(404).end();
         }

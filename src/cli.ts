@@ -10,6 +10,8 @@ import { Registry } from './db.js';
 import { BridgeDaemon } from './daemon.js';
 import { FeishuClient } from './feishu/client.js';
 import { mergeHooks } from './install-hooks.js';
+import { WebAuth } from './web/auth.js';
+import { WebServer, vendorFiles } from './web/server.js';
 
 const bridgeDir = path.join(os.homedir(), '.bridge');
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -55,18 +57,34 @@ async function start() {
     console.log(line);
     try { fs.appendFileSync(logPath, line + '\n'); } catch {}
   };
+  const registry = new Registry(path.join(bridgeDir, 'bridge.db'));
+  const auth = new WebAuth(registry);
+  const loginPath = () => `/#/login?t=${auth.issueLoginToken()}`;
   const daemon = new BridgeDaemon({
-    cfg,
-    registry: new Registry(path.join(bridgeDir, 'bridge.db')),
+    cfg, registry,
     feishu: new FeishuClient(cfg),
     mcpEntry: path.join(here, 'permission-mcp.js'),
     log,
+    loginLink: () => (cfg.publicUrl ? cfg.publicUrl.replace(/\/$/, '') + loginPath() : null),
+    localLoginLink: () => `http://127.0.0.1:${cfg.webPort}${loginPath()}`,
   });
   await daemon.start();
   log(`bridged 已启动，端口 ${cfg.port}`);
+  const web = new WebServer({
+    backend: daemon.webBackend(), auth, publicUrl: cfg.publicUrl,
+    staticDir: path.join(here, '..', 'web'), vendor: vendorFiles(path.join(here, '..')), log,
+  });
+  try {
+    await web.listen(cfg.webPort);
+    log(`手机网页服务已启动：127.0.0.1:${cfg.webPort}${cfg.publicUrl ? `，公网地址 ${cfg.publicUrl}` : '（还没配置 publicUrl）'}`);
+  } catch (e) {
+    // 端口被占用等：不影响飞书功能
+    log(`手机网页服务启动失败，已跳过：${(e as Error)?.message ?? e}`);
+  }
   if (!cfg.ownerOpenId) log(`尚未配对：在飞书单聊里给机器人发送配对码 ${cfg.pairingCode ?? '（缺失，请重新运行 bridge setup）'}`);
-  process.on('SIGINT', async () => { await daemon.stop(); process.exit(0); });
-  process.on('SIGTERM', async () => { await daemon.stop(); process.exit(0); });
+  const shutdown = async () => { await web.close().catch(() => {}); await daemon.stop(); process.exit(0); };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
 
 async function status() {
@@ -83,9 +101,20 @@ function logs() {
   console.log(fs.readFileSync(p, 'utf8').split('\n').slice(-50).join('\n'));
 }
 
+// 本机调试用：不经过飞书，直接向正在运行的 daemon 要一个登录链接
+async function webLink() {
+  const cfg = loadConfig(bridgeDir);
+  try {
+    const res = await fetch(`http://127.0.0.1:${cfg.port}/web/login-link`);
+    if (!res.ok) { console.log('daemon 没有提供登录链接（版本过旧？）'); return; }
+    console.log(((await res.json()) as { url: string }).url);
+    console.log('链接 5 分钟内有效，只能使用一次。只能在这台 Mac 上打开。');
+  } catch { console.log('daemon 未运行'); }
+}
+
 const cmd = process.argv[2];
 const commands: Record<string, () => void | Promise<void>> = {
-  setup, 'install-hooks': installHooks, start, status, logs,
+  setup, 'install-hooks': installHooks, start, status, logs, 'web-link': webLink,
 };
 if (cmd && commands[cmd]) { await commands[cmd](); }
-else { console.log('用法: bridge <setup|install-hooks|start|status|logs>'); process.exit(cmd ? 1 : 0); }
+else { console.log('用法: bridge <setup|install-hooks|start|status|logs|web-link>'); process.exit(cmd ? 1 : 0); }

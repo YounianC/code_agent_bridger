@@ -23,3 +23,9 @@ test('「停止」 is the same as /stop, but only as a whole message', () => {
   for (const t of ['停止', ' 停止 ', '/停止']) expect(parseIncoming(t)).toEqual({ kind: 'stop' });
   expect(parseIncoming('停止使用旧接口')).toEqual({ kind: 'text', text: '停止使用旧接口' });
 });
+
+test('「网页」 and /web open the mobile web login', () => {
+  expect(parseIncoming('网页')).toEqual({ kind: 'web' });
+  expect(parseIncoming(' /web ')).toEqual({ kind: 'web' });
+  expect(parseIncoming('网页怎么用')).toEqual({ kind: 'text', text: '网页怎么用' });
+});
