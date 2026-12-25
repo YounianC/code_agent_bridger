@@ -8,6 +8,7 @@ import { FakeFeishu } from './helpers/fake-feishu.js';
 import type { LoginLink } from '../src/hooks/endpoint.js';
 import type { RunnerEvents, RunHandle, RunnerOpts } from '../src/runner.js';
 import { noopDesktopOps, type DesktopOps } from '../src/desktop.js';
+import { BadRequestError } from '../src/web/backend.js';
 
 let dir: string, reg: Registry, feishu: FakeFeishu, daemon: BridgeDaemon;
 let runs: Array<{ sessionId: string; isNew?: boolean; projectDir: string; prompt: string; ev: RunnerEvents; handle: RunHandle & { finish(ok?: boolean): void } }>;
@@ -1264,6 +1265,42 @@ test('sessions archived in the desktop app are left out of the recent lists, but
   expect(daemon.webGetSession('old1')).toMatchObject({ id: 'old1', title: '归档了的' });
 });
 
+test('a session archived on the web leaves the recent lists, is listed under archived, and comes back when restored or messaged', async () => {
+  const a = transcript('a1', [userLine('任务A', { cwd: '/w/alpha' }), asstLine('A 完成')], '-w-alpha');
+  const b = transcript('b1', [userLine('任务B', { cwd: '/w/alpha' }), asstLine('B 完成')], '-w-alpha');
+  transcript('c1', [userLine('任务C', { cwd: '/w/alpha' }), asstLine('C 完成')], '-w-alpha'); // bridge 还没接触过的会话
+  await startSession('a1', a, '/w/alpha');
+  await startSession('b1', b, '/w/alpha');
+  const events: any[] = [];
+  daemon.subscribe(ev => events.push(ev));
+
+  expect(daemon.webArchive('a1', true)).toBe(true);
+  expect(daemon.webArchive('c1', true)).toBe(true);
+  expect(daemon.webArchive('nope', true)).toBe(false);
+  expect(events).toContainEqual({ type: 'session', sessionId: 'a1' }); // 别的设备上的列表也跟着变
+  let g = daemon.webListSessions();
+  expect(g.recent.map(s => s.id)).toEqual(['b1']);
+  expect(g.archived).toBe(2);
+  expect(daemon.webListArchived().map(s => s.id).sort()).toEqual(['a1', 'c1']);
+  expect(daemon.webGetSession('a1')).toMatchObject({ archived: true, title: '任务A' }); // 知道地址照样能打开
+  expect(daemon.webGetSession('b1')).toMatchObject({ archived: false });
+  // 飞书的最近会话是同一份
+  await click({ action: 'list', page: '0' });
+  expect(str(lastOf('update')!.content)).not.toContain('任务A');
+
+  expect(daemon.webArchive('c1', false)).toBe(true);
+  g = daemon.webListSessions();
+  expect(g.recent.map(s => s.id).sort()).toEqual(['b1', 'c1']);
+  expect(g.archived).toBe(1);
+
+  // 给归档了的会话发消息：自己回来，跑完也留在「最近」
+  await daemon.webSend('a1', '继续');
+  g = daemon.webListSessions();
+  expect(g.running.map(s => s.id)).toEqual(['a1']);
+  expect(g.archived).toBe(0);
+  expect(daemon.webGetSession('a1')).toMatchObject({ archived: false });
+});
+
 test('web session list: one group per session by priority; the project filter only narrows pinned and recent', async () => {
   const a = transcript('a1', [userLine('任务A', { cwd: '/w/alpha' }), asstLine('A 完成')], '-w-alpha');
   const b = transcript('b1', [userLine('任务B', { cwd: '/w/beta' }), asstLine('B 完成')], '-w-beta');
@@ -1327,6 +1364,23 @@ test('web history lists the local images a reply mentions, and only those can be
   expect(() => daemon.webImage('s1', 'chart.png')).toThrow();
   expect(() => daemon.webImage('nope', shown)).toThrow();
   expect(daemon.webBackend().image('s1', shown)).toBe(shown);
+});
+
+test('an image sent from the web page is saved under the bridge dir and shown back only to the session that mentions it', async () => {
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)]);
+  const b = daemon.webBackend();
+  const sent = b.saveUpload(png), unsent = b.saveUpload(png);
+  expect(path.dirname(sent)).toBe(path.join(dir, 'images'));
+  expect(fs.readFileSync(sent).equals(png)).toBe(true);
+  expect(() => b.saveUpload(Buffer.from('<script>alert(1)</script>'))).toThrow(BadRequestError);
+
+  const note = `看这张图\n\n[我在手机网页上发了 1 张图片，请用 Read 工具查看]\n- ${sent}`;
+  await startSession('s1', transcript('s1', [userLine(note), asstLine('看到了')]), '/p/app');
+  await startSession('s2', transcript('s2', [userLine('别的会话'), asstLine('好')]), '/p/app');
+  expect(daemon.webImage('s1', sent)).toBe(sent);
+  expect(daemon.webHistory('s1', {}).items[1]).not.toHaveProperty('images'); // 回复里不重复带用户自己发的图
+  expect(() => daemon.webImage('s2', sent)).toThrow();   // 别的会话看不到
+  expect(() => daemon.webImage('s1', unsent)).toThrow(); // 传了但没发进这个会话
 });
 
 test('web history carries the restart notice when a session is opened, not on every page', async () => {

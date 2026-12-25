@@ -1,5 +1,6 @@
 // 前端联调用：带假数据的网页服务。不碰真实的 daemon、飞书和 ~/.claude。
 // 运行：npx tsx tests/helpers/web-demo.ts，然后打开打印出来的登录链接。
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +13,13 @@ import {
   type WebBackend, type WebEvent,
 } from '../../src/web/backend.js';
 import { WebServer, vendorFiles } from '../../src/web/server.js';
+import { listDirs } from '../../src/web/browse.js';
+import { saveUpload } from '../../src/web/uploads.js';
+
+// 演示用的假主目录，给「选择电脑上的文件夹」翻
+const demoHome = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-demo-home-'));
+for (const d of ['Code/api-server/src', 'Code/web-app', 'Code/空项目', 'Documents/笔记', 'Downloads', '.config/secret'])
+  fs.mkdirSync(path.join(demoHome, d), { recursive: true });
 
 const PORT = 8749;
 const PAGE = 30;
@@ -37,7 +45,7 @@ function add(id: string, title: string, projectDir: string, minutesAgo: number, 
     view: {
       id, title, project: path.basename(projectDir), projectDir, status: 'idle', driver: null,
       preview: (last?.text ?? '').replace(/\s+/g, ' ').slice(0, 80), lastAt: now - minutesAgo * 60_000,
-      queued: 0, pending: null, ...view,
+      queued: 0, pending: null, archived: false, ...view,
     },
   });
 }
@@ -140,10 +148,11 @@ const backend: WebBackend = {
     const inProject = (s: Demo) => !project || s.view.projectDir === project;
     const attention = all.filter(s => s.view.status === 'pending');
     const running = all.filter(s => s.view.status === 'running');
-    const rest = all.filter(s => !attention.includes(s) && !running.includes(s) && inProject(s));
+    const rest = all.filter(s => !attention.includes(s) && !running.includes(s) && inProject(s) && !s.view.archived);
     return {
       attention: attention.map(s => s.view), running: running.map(s => s.view),
       pinned: rest.filter(s => s.pinned).map(s => s.view), recent: rest.filter(s => !s.pinned).map(s => s.view),
+      archived: all.filter(s => s.view.archived).length,
     };
   },
   listProjects(): ProjectItem[] {
@@ -156,6 +165,15 @@ const backend: WebBackend = {
       map.set(v.projectDir!, it);
     }
     return [...map.values()];
+  },
+  browseDirs: dir => listDirs(dir, demoHome),
+  listArchived: () => [...sessions.values()].filter(s => s.view.archived).map(s => s.view).sort((x, y) => y.lastAt - x.lastAt),
+  archive(id, archived) {
+    const s = sessions.get(id);
+    if (!s) return false;
+    s.view.archived = archived;
+    touch(id);
+    return true;
   },
   getSession: id => sessions.get(id)?.view ?? null,
   // 演示里的游标就是条目下标
@@ -172,6 +190,7 @@ const backend: WebBackend = {
   async sendMessage(id, text) {
     const s = get(id);
     if (s.view.pending) { backend.answerPermission(s.view.pending.requestId, { decision: 'deny', message: text }); return { status: 'answered' }; }
+    s.view.archived = false; // 又用起来了：回到「最近」
     if (s.view.status === 'running') {
       s.queued.push(text); s.view.queued = s.queued.length;
       const desk = s.view.driver === 'desktop';
@@ -209,7 +228,9 @@ const backend: WebBackend = {
   subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
   setPageVisible(visible) { console.log(`页面在前台：${visible}`); },
   onDeviceLogin(ua) { console.log(`新设备登录：${ua}`); },
+  saveUpload: data => saveUpload(data, path.join(demoHome, '.uploads')),
   image(id, file) {
+    if (file.startsWith(path.join(fs.realpathSync(demoHome), '.uploads') + path.sep) || file.startsWith(path.join(demoHome, '.uploads') + path.sep)) return file;
     if (id !== 's-image' || (file !== demoImage && file !== goneImage)) throw new NotFoundError('图片不存在');
     return file;
   },

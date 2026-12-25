@@ -6,12 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { Registry } from '../src/db.js';
 import { WebAuth } from '../src/web/auth.js';
-import { NotFoundError, type SessionView, type WebBackend, type WebEvent } from '../src/web/backend.js';
+import { BadRequestError, NotFoundError, type SessionView, type WebBackend, type WebEvent } from '../src/web/backend.js';
 import { WebServer } from '../src/web/server.js';
 
 const view: SessionView = {
   id: 's1', title: '修复登录超时', project: 'api-server', projectDir: '/w/api-server',
-  status: 'idle', driver: null, preview: '改好了', lastAt: 1, queued: 0, pending: null,
+  status: 'idle', driver: null, preview: '改好了', lastAt: 1, queued: 0, pending: null, archived: false,
 };
 
 let server: WebServer, auth: WebAuth, port: number, calls: any[], visible: boolean[], listeners: Set<(ev: WebEvent) => void>;
@@ -21,7 +21,14 @@ let staticRoot = '';
 
 function fakeBackend(): WebBackend {
   return {
-    listSessions: project => { calls.push(['listSessions', project]); return { attention: [], running: [], pinned: [], recent: [view] }; },
+    listSessions: project => { calls.push(['listSessions', project]); return { attention: [], running: [], pinned: [], recent: [view], archived: 1 }; },
+    listArchived: () => [{ ...view, id: 'old', archived: true }],
+    browseDirs: dir => {
+      calls.push(['browseDirs', dir]);
+      if (dir === '/etc') throw new BadRequestError('只能选主目录里的文件夹');
+      return { dir: dir ?? '/home/me', parent: dir ? '/home/me' : null, dirs: [{ name: 'code', dir: '/home/me/code' }], more: false };
+    },
+    archive: (id, archived) => { calls.push(['archive', id, archived]); return id === 's1'; },
     listProjects: () => [{ dir: '/w/api-server', name: 'api-server', sessions: 1, running: 0, pending: 0 }],
     getSession: id => (id === 's1' ? view : null),
     history: (id, q) => {
@@ -36,6 +43,11 @@ function fakeBackend(): WebBackend {
     subscribe: l => { listeners.add(l); return () => listeners.delete(l); },
     setPageVisible: v => { visible.push(v); },
     onDeviceLogin: ua => { calls.push(['deviceLogin', ua]); },
+    saveUpload: data => {
+      calls.push(['saveUpload', data.length]);
+      if (data.length < 4) throw new BadRequestError('只能发图片');
+      return '/bridge/images/web-1.png';
+    },
     image: (id, file) => {
       calls.push(['image', id, file]);
       if (id !== 's1' || !file.endsWith('chart.png')) throw new NotFoundError('no image');
@@ -45,7 +57,7 @@ function fakeBackend(): WebBackend {
 }
 
 type Res = { status: number; headers: http.IncomingHttpHeaders; text: string; json: any };
-function call(method: string, p: string, o: { body?: unknown; cookie?: string; origin?: string | null; host?: string; headers?: Record<string, string> } = {}): Promise<Res> {
+function call(method: string, p: string, o: { body?: unknown; raw?: Buffer; cookie?: string; origin?: string | null; host?: string; headers?: Record<string, string> } = {}): Promise<Res> {
   return new Promise((resolve, reject) => {
     const data = o.body === undefined ? undefined : JSON.stringify(o.body);
     const headers: Record<string, string> = { host: o.host ?? `127.0.0.1:${port}`, ...o.headers };
@@ -63,6 +75,7 @@ function call(method: string, p: string, o: { body?: unknown; cookie?: string; o
     });
     req.on('error', reject);
     if (data !== undefined) req.write(data);
+    if (o.raw) req.write(o.raw);
     req.end();
   });
 }
@@ -96,7 +109,7 @@ test('static files are public with security headers; the API needs a login', asy
   expect(page.status).toBe(200);
   expect(page.text).toContain('<title>Bridge</title>');
   expect(page.headers['content-security-policy']).toBe(
-    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
   expect(page.headers['x-content-type-options']).toBe('nosniff');
   expect((await call('GET', '/vendor/lib.js')).text).toContain('export const x');
   expect((await call('GET', '/..%2fsecret.txt')).status).toBe(404);
@@ -234,6 +247,19 @@ test('routes map onto the backend; errors become 400 / 404 / 409', async () => {
   expect((await call('POST', '/api/sessions/s1/messages', { cookie, body: { text: '  ' } })).status).toBe(400);
   expect((await call('POST', '/api/sessions', { cookie, body: { projectDir: '/w/x', text: '开始' } })).json).toEqual({ sessionId: 'new1' });
   expect((await call('POST', '/api/sessions/s1/stop', { cookie, body: {} })).json).toEqual({ message: '已请求终止' });
+  expect((await call('POST', '/api/sessions/s1/archive', { cookie, body: { archived: true } })).json).toEqual({ ok: true });
+  expect((await call('POST', '/api/sessions/s1/archive', { cookie, body: { archived: false } })).status).toBe(200);
+  expect(calls).toContainEqual(['archive', 's1', true]);
+  expect(calls).toContainEqual(['archive', 's1', false]);
+  expect((await call('POST', '/api/sessions/s1/archive', { cookie, body: {} })).status).toBe(400); // 要明说是归档还是恢复
+  expect((await call('POST', '/api/sessions/nope/archive', { cookie, body: { archived: true } })).status).toBe(404);
+  expect((await call('GET', '/api/archived', { cookie })).json.map((s: any) => s.id)).toEqual(['old']);
+  expect((await call('GET', '/api/archived')).status).toBe(401);
+  expect((await call('GET', '/api/dirs', { cookie })).json).toMatchObject({ dir: '/home/me', parent: null, dirs: [{ name: 'code' }] });
+  expect((await call('GET', '/api/dirs?dir=' + encodeURIComponent('/home/me/code'), { cookie })).json.dir).toBe('/home/me/code');
+  expect(calls).toContainEqual(['browseDirs', '/home/me/code']);
+  expect((await call('GET', '/api/dirs?dir=/etc', { cookie })).status).toBe(400); // 主目录以外的不给看
+  expect((await call('GET', '/api/dirs')).status).toBe(401);
   expect((await call('GET', '/api/sessions/s1/history?after=10', { cookie })).json.endCursor).toBe(10);
   expect(calls).toContainEqual(['history', 's1', { before: undefined, after: 10 }]);
   await call('GET', '/api/sessions/s1/history?after=10&notices=1', { cookie }); // 从缓存重新打开会话：增量之外还要当前的系统提示
@@ -333,6 +359,22 @@ test('logout ends the event streams of this device only; logout-all ends every s
   expect(other.ended()).toBe(true);
   expect(visible).toEqual([true, false, true, false]);
   for (const s of [a1, a2, other]) s.destroy();
+});
+
+test('an image upload goes to the backend as raw bytes; it needs a login, an image content type and a sane size', async () => {
+  const { cookie } = await login();
+  const png = { 'content-type': 'image/png' };
+  const ok = await call('POST', '/api/uploads', { cookie, raw: Buffer.alloc(2000, 1), headers: png });
+  expect(ok.status).toBe(200);
+  expect(ok.json).toEqual({ path: '/bridge/images/web-1.png' });
+  expect(calls).toContainEqual(['saveUpload', 2000]);
+  expect((await call('POST', '/api/uploads', { cookie, raw: Buffer.alloc(2), headers: png })).status).toBe(400); // 后端说不是图片
+  expect((await call('POST', '/api/uploads', { cookie, raw: Buffer.alloc(2000), headers: { 'content-type': 'text/plain' } })).status).toBe(415);
+  expect((await call('POST', '/api/uploads', { raw: Buffer.alloc(2000), headers: png })).status).toBe(401);
+  expect((await call('POST', '/api/uploads', { cookie, raw: Buffer.alloc(2000), headers: png, origin: 'https://evil.example.com' })).status).toBe(403);
+  const n = calls.length;
+  expect((await call('POST', '/api/uploads', { cookie, raw: Buffer.alloc(11 * 1024 * 1024), headers: png })).status).toBe(413);
+  expect(calls.length).toBe(n);
 });
 
 test('a body over the size limit gets a 413 JSON error', async () => {

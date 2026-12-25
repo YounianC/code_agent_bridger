@@ -19,6 +19,8 @@ import {
 } from './transcript.js';
 import { findImagePaths } from './images.js';
 import { readHistory } from './history.js';
+import { listDirs } from './web/browse.js';
+import { saveUpload } from './web/uploads.js';
 import { ProgressCard, describeTool } from './progress.js';
 import { runResume, type RunHandle } from './runner.js';
 import { startWatcher } from './watcher.js';
@@ -474,7 +476,7 @@ export class BridgeDaemon {
   private async withImages(m: IncomingMessage, text: string, reply: (t: string) => void): Promise<string | null> {
     const keys = m.imageKeys ?? [];
     if (!keys.length) return text;
-    const dir = path.join(this.cfg.bridgeDir, 'images');
+    const dir = this.uploadDir();
     const paths: string[] = [];
     try {
       fs.mkdirSync(dir, { recursive: true });
@@ -495,6 +497,7 @@ export class BridgeDaemon {
   private async deliverText(row: SessionRow, text: string, origin: MessageOrigin = 'feishu'): Promise<SendResult> {
     const id = row.sessionId;
     if (row.state === 'archived') this.reg.updateSession(id, { state: 'idle' }); // 用户主动选的旧会话，恢复接收
+    this.reg.setHidden(id, null); // 归档了的会话又用起来了：回到「最近」里
     this.reg.enqueue(id, text, this.now(), origin);
     this.emit({ type: 'session', sessionId: id });
     // 排队提示：网页总能收到；飞书只在消息来自飞书时才回
@@ -1211,7 +1214,7 @@ export class BridgeDaemon {
   }
 
   // 一个会话在网页上的样子。procs 给了就用它（列表页一次扫描），否则单独查这个会话
-  private viewOf(id: string, f?: TranscriptFile, procs?: Map<string, ClaudeProc[]>): SessionView | null {
+  private viewOf(id: string, f?: TranscriptFile, procs?: Map<string, ClaudeProc[]>, hidden?: Set<string>): SessionView | null {
     const row = this.reg.getSession(id);
     const tp = f?.transcriptPath ?? row?.transcriptPath;
     if (!tp) return null;
@@ -1231,7 +1234,7 @@ export class BridgeDaemon {
     return {
       id, title: oneLine(title, 60), project: proj, projectDir: this.catalog.projectDirOf(file, row),
       status, driver, preview: this.catalog.preview(file), lastAt: this.catalog.lastTalkAt(file),
-      queued: this.reg.queueLength(id), pending,
+      queued: this.reg.queueLength(id), pending, archived: hidden ? hidden.has(id) : this.reg.hiddenIds().has(id),
     };
   }
 
@@ -1243,12 +1246,13 @@ export class BridgeDaemon {
     const byId = new Map(files.map(f => [f.sessionId, f]));
     const procs = new Map<string, ClaudeProc[]>();
     for (const p of this.desktop.allProcs()) procs.set(p.sessionId, [...(procs.get(p.sessionId) ?? []), p]);
+    const hidden = this.reg.hiddenIds();
     const seen = new Set<string>();
     const take = (ids: string[], filtered: boolean): SessionView[] => {
       const out: SessionView[] = [];
       for (const id of ids) {
         if (seen.has(id)) continue;
-        const v = this.viewOf(id, byId.get(id), procs);
+        const v = this.viewOf(id, byId.get(id), procs, hidden);
         if (!v || (filtered && dirs && !(v.projectDir && dirs.includes(v.projectDir)))) continue;
         seen.add(id);
         out.push(v);
@@ -1263,7 +1267,24 @@ export class BridgeDaemon {
     ])], false);
     const pinned = take(this.catalog.pinnedIds(), true);
     const recent = take(this.catalog.recent(files).map(f => f.sessionId), true);
-    return { attention, running, pinned, recent };
+    return { attention, running, pinned, recent, archived: [...hidden].filter(id => byId.has(id)).length };
+  }
+
+  // 在 bridge 里归档了的会话（转录还在的），最近聊过的在前
+  webListArchived(): SessionView[] {
+    const byId = new Map(this.catalog.scan().map(f => [f.sessionId, f]));
+    const hidden = this.reg.hiddenIds();
+    return [...hidden].filter(id => byId.has(id)).map(id => this.viewOf(id, byId.get(id), undefined, hidden))
+      .filter((v): v is SessionView => !!v).sort((a, b) => b.lastAt - a.lastAt);
+  }
+
+  // 归档只是不再列在「最近」里：正在跑或等处理的照样显示，知道地址也照样能打开；再发消息就自己回来。
+  // 桌面 App 里看不到 bridge 创建的会话，没法在那边归档，所以 bridge 自己记一份
+  webArchive(sessionId: string, archived: boolean): boolean {
+    if (!this.ensureRegistered(sessionId)) return false;
+    this.reg.setHidden(sessionId, archived ? this.now() : null);
+    this.emit({ type: 'session', sessionId });
+    return true;
   }
 
   webListProjects(): ProjectItem[] {
@@ -1310,9 +1331,13 @@ export class BridgeDaemon {
   // 免得这个接口变成任意读本机文件的入口
   webImage(sessionId: string, file: string): string {
     if (!this.ensureRegistered(sessionId)) throw new NotFoundError('会话不存在');
-    const p = path.isAbsolute(file) ? this.imagesIn(file)[0] : undefined;
+    // 用户自己发来的图片（网页或飞书）存在 bridge 的图片目录里，回复里的图片不会从那儿取，所以单独认
+    const p = !path.isAbsolute(file) ? undefined
+      : this.imagesIn(file)[0] ?? findImagePaths(file).find(x => x.startsWith(this.uploadDir() + path.sep));
     if (!p || p !== path.resolve(file)) throw new NotFoundError('图片不存在');
     if (this.shownImages.get(sessionId)?.has(p) || this.transcriptMentions(sessionId, p)) return p;
+    // 带图的消息还在排队、没进转录：页面上那条「排队中」也要能显示图片
+    if (this.reg.queuedTexts(sessionId).some(t => t.includes(p))) return p;
     throw new NotFoundError('图片不存在');
   }
 
@@ -1327,7 +1352,12 @@ export class BridgeDaemon {
 
   // 一段文字里提到的本机图片（用户自己发来的那些不算）
   private imagesIn(text: string): string[] {
-    return findImagePaths(text, { excludeDirs: [path.join(this.cfg.bridgeDir, 'images')] });
+    return findImagePaths(text, { excludeDirs: [this.uploadDir()] });
+  }
+
+  // 用户发来的图片存在这里
+  private uploadDir(): string {
+    return path.join(this.cfg.bridgeDir, 'images');
   }
 
   // 有设备登录了手机网页：在飞书里告诉 owner，不是本人操作能及时发现
@@ -1340,6 +1370,9 @@ export class BridgeDaemon {
     return {
       listSessions: project => this.webListSessions(project),
       listProjects: () => this.webListProjects(),
+      browseDirs: dir => listDirs(dir, os.homedir()),
+      listArchived: () => this.webListArchived(),
+      archive: (id, archived) => this.webArchive(id, archived),
       getSession: id => this.webGetSession(id),
       history: (id, q) => this.webHistory(id, q),
       sendMessage: (id, text) => this.webSend(id, text),
@@ -1349,6 +1382,7 @@ export class BridgeDaemon {
       subscribe: listener => this.subscribe(listener),
       setPageVisible: visible => this.setPageVisible(visible),
       onDeviceLogin: ua => this.onDeviceLogin(ua),
+      saveUpload: data => saveUpload(data, this.uploadDir()),
       image: (id, file) => this.webImage(id, file),
     };
   }

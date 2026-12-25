@@ -66,6 +66,11 @@ const ICONS = {
   send: ['M12 19V5M5.5 11.5L12 5l6.5 6.5'],
   phone: ['M9.5 3h5A2.5 2.5 0 0 1 17 5.5v13a2.5 2.5 0 0 1-2.5 2.5h-5A2.5 2.5 0 0 1 7 18.5v-13A2.5 2.5 0 0 1 9.5 3Z', 'M11 17.5h2'],
   grid: [iconBox(4, 4), iconBox(13, 4), iconBox(4, 13), iconBox(13, 13)],
+  more: ['M5 12h.01', 'M12 12h.01', 'M19 12h.01'],
+  archive: ['M4 6h16v4H4Z', 'M6 10v8a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-8', 'M10 14h4'],
+  restore: ['M5 9h9a5 5 0 0 1 0 10H9', 'M9 5L5 9l4 4'],
+  image: ['M5 5h14a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Z', 'M4 16l4.5-4.5 4 4 2.5-2.5 5 5', 'M15 9.5h.01'],
+  folder: ['M4 7.5a2 2 0 0 1 2-2h3.6l2 2H18a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z'],
 };
 function icon(name, size = '') {
   const ns = 'http://www.w3.org/2000/svg';
@@ -85,7 +90,10 @@ const enc = encodeURIComponent;
 const onLoginPage = () => location.hash.startsWith('#/login');
 
 async function api(path, body) {
-  const res = await fetch(path, body === undefined ? {} : {
+  // body 是 Blob 就原样传（上传图片），否则当 JSON
+  const res = await fetch(path, body === undefined ? {} : body instanceof Blob ? {
+    method: 'POST', headers: { 'content-type': body.type }, body,
+  } : {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   }).catch(() => { throw new Error('网络不通'); }); // 浏览器自带的报错是英文
   const data = await res.json().catch(() => ({}));
@@ -154,13 +162,14 @@ const chip = (text, color = '') => h('span', { class: `chip ${color}`.trim() }, 
 const twoLines = (title, sub) => h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, title), h('span', { class: 'row-sub' }, sub));
 const shortDir = dir => dir.replace(/^\/(?:Users|home)\/[^/]+/, '~');
 
-function openSheet(title, body, closeLabel = '完成') {
+// onClose：右上角按钮不是关掉弹层，而是回到上一步（比如从选文件夹回到新会话）
+function openSheet(title, body, closeLabel = '完成', onClose = () => closeSheet()) {
   closeSheet(true); // 接着就要开新的，旧的不等退场
   $sheet.append(h('div', { class: 'overlay', onclick: e => { if (e.target === e.currentTarget) closeSheet(); } },
     h('div', { class: 'sheet', role: 'dialog', 'aria-label': title },
       h('span', { class: 'grab', 'aria-hidden': 'true' }),
       h('div', { class: 'sheet-head' }, h('h2', {}, title),
-        h('button', { class: 'btn text', type: 'button', onclick: () => closeSheet() }, closeLabel)),
+        h('button', { class: 'btn text', type: 'button', onclick: () => onClose() }, closeLabel)),
       body)));
 }
 function closeSheet(now = false) {
@@ -186,9 +195,9 @@ document.addEventListener('touchstart', () => {}, { passive: true });
 // 服务端给的项目，加上手动添加、还没有会话的目录
 function allProjects() {
   const known = new Set(state.projects.map(p => p.dir));
-  return [...state.projects, ...state.extraDirs.filter(d => !known.has(d))
-    .map(d => ({ dir: d, name: d.split('/').filter(Boolean).pop() || d, sessions: 0, running: 0, pending: 0 }))];
+  return [...state.projects, ...state.extraDirs.filter(d => !known.has(d)).map(emptyProject)];
 }
+const emptyProject = dir => ({ dir, name: dir.split('/').filter(Boolean).pop() || dir, sessions: 0, running: 0, pending: 0 });
 
 // ---- 登录 ----
 
@@ -405,7 +414,7 @@ function renderList() {
         value: state.query, oninput: e => { state.query = e.target.value; renderGroups(); },
       })),
       h('div', { id: 'groups' }),
-      h('button', { class: 'fab', type: 'button', onclick: openNewSession }, icon('plus', 'bold'), '新会话')));
+      h('button', { class: 'fab', type: 'button', onclick: () => openNewSession() }, icon('plus', 'bold'), '新会话')));
   }
   const proj = allProjects().find(p => p.dir === state.project);
   $('switcher-name').textContent = proj ? proj.name : '全部项目';
@@ -484,10 +493,13 @@ function renderGroups() {
     ].filter(Boolean);
     const empty = text => h('p', { class: 'empty' }, text);
     if (q) return parts.length ? parts : [empty('没有匹配的会话')];
+    // 归档过会话才有这个入口，排在最下面
+    const archived = g.archived > 0 && h('div', { class: 'card' }, h('button', { class: 'row', type: 'button', onclick: openArchived },
+      h('span', { class: 'avatar white', 'aria-hidden': 'true' }, icon('archive')), twoLines('已归档', `${g.archived} 个会话`), icon('right', 's18 faint')));
     // 「需要你处理」「运行中」不受项目筛选影响，有内容也可能全是别的项目的
     const mine = [...g.attention, ...g.running, ...g.pinned, ...g.recent].some(s => s.projectDir === state.project);
-    if (state.project && !mine) return [...parts, empty('这个项目下还没有会话')];
-    return parts.length ? parts : [empty('还没有会话')];
+    if (state.project && !mine) return [...parts, empty('这个项目下还没有会话'), archived];
+    return parts.length ? [...parts, archived] : [empty('还没有会话'), archived];
   });
 }
 
@@ -620,7 +632,101 @@ async function openChat(id) {
   if (!state.groups) refreshList().catch(() => {});
 }
 
-const userNode = text => h('div', { class: 'msg user' }, h('div', { class: 'bubble' }, text));
+// ---- 发图片 ----
+// 图片先传到电脑上，再把路径按固定格式写在消息末尾，Claude 用 Read 去看（飞书发图也是这个办法）。
+// 显示的时候反过来：把这段说明从文字里拿掉，换成图片
+
+const SHOT_NOTE = /(?:^|\n+)\[我在(?:飞书|手机网页)上发了 \d+ 张图片，请用 Read 工具查看\]\n((?:- [^\n]+(?:\n|$))+)/g;
+const MAX_SHOTS = 9;
+const SHOT_EDGE = 2000; // 长边压到这么大：手机原图动辄几兆，传得慢，Claude 也用不上那么多像素
+const localShots = new Map(); // 这次打开页面后自己发的图片：电脑上的路径 -> 本地预览地址，不用再从服务端取
+
+function splitShots(text) {
+  const images = [];
+  const rest = text.replace(SHOT_NOTE, (_, list) => { images.push(...list.trim().split('\n').map(l => l.slice(2))); return ''; });
+  return { text: rest.trim(), images };
+}
+function withShots(text, paths) {
+  if (!paths.length) return text;
+  return `${text ? text + '\n\n' : ''}[我在手机网页上发了 ${paths.length} 张图片，请用 Read 工具查看]\n${paths.map(p => `- ${p}`).join('\n')}`;
+}
+
+// 缩小并转成 JPEG。用 <img> 解码：照片的拍摄方向它会自己摆正
+async function shrink(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const k = Math.min(1, SHOT_EDGE / Math.max(img.naturalWidth, img.naturalHeight));
+    const cv = document.createElement('canvas');
+    cv.width = Math.max(1, Math.round(img.naturalWidth * k));
+    cv.height = Math.max(1, Math.round(img.naturalHeight * k));
+    const g = cv.getContext('2d');
+    g.fillStyle = '#fff'; // 透明的地方垫成白的，JPEG 没有透明
+    g.fillRect(0, 0, cv.width, cv.height);
+    g.drawImage(img, 0, 0, cv.width, cv.height);
+    const blob = await new Promise(done => cv.toBlob(done, 'image/jpeg', 0.85));
+    if (!blob) throw new Error('转换失败');
+    return blob;
+  } finally { URL.revokeObjectURL(url); }
+}
+
+// 还没传的传上去。传过的记着路径，失败重试时不重复传
+async function uploadShots(shots) {
+  for (const s of shots) {
+    if (s.path) continue;
+    s.path = (await api('/api/uploads', s.blob)).path;
+    localShots.set(s.path, s.url);
+  }
+  return shots.map(s => s.path);
+}
+
+// 输入框旁边选图片用的一套东西：预览条、隐藏的文件选择框、已选的图片。onChange：选了或删了之后
+function attacher(onChange = () => {}) {
+  let shots = []; // 每张：{ blob, url }，传上去之后多一个 path
+  const strip = h('div', { class: 'attach', hidden: true });
+  const draw = () => {
+    strip.hidden = !shots.length;
+    strip.replaceChildren(...shots.map(s => h('div', { class: 'attach-item' }, h('img', { src: s.url, alt: '待发送的图片' }),
+      h('button', { class: 'attach-x', type: 'button', 'aria-label': '移除这张图片', onclick: () => { shots = shots.filter(x => x !== s); draw(); } }, '×'))));
+    onChange();
+  };
+  const add = async files => {
+    for (const f of files) {
+      if (shots.length >= MAX_SHOTS) { toast(`一次最多发 ${MAX_SHOTS} 张图片`); break; }
+      try { const blob = await shrink(f); shots.push({ blob, url: URL.createObjectURL(blob) }); }
+      catch { toast('有一张图片读不了，没有加上'); }
+      draw();
+    }
+  };
+  const input = h('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true, 'aria-hidden': 'true', tabindex: '-1',
+    onchange: () => { const files = [...input.files]; input.value = ''; add(files); } });
+  // 粘贴板里有图片就当作选了图片（电脑上截图后直接粘贴）
+  const onpaste = e => {
+    const files = [...(e.clipboardData?.files ?? [])].filter(f => f.type.startsWith('image/'));
+    if (files.length) { e.preventDefault(); add(files); }
+  };
+  return { strip, input, onpaste, pick: () => input.click(), list: () => shots, restore: s => { shots = [...s]; draw(); },
+    take: () => { const t = shots; shots = []; draw(); return t; } };
+}
+
+const shotSrc = p => localShots.get(p) ?? `/api/sessions/${encodeURIComponent(state.chat.id)}/image?p=${encodeURIComponent(p)}`;
+
+// 用户消息的内容：文字气泡，下面是发的图片。previews：还没传完的图片的本地预览。
+// plain：只是摆出来、不能点开看大图（外面已经是个按钮时用）
+function userParts(raw, previews = [], plain = false) {
+  const { text, images } = splitShots(raw);
+  const srcs = [...images.map(p => [shotSrc(p), p.split('/').pop()]), ...previews.map(u => [u, '图片'])];
+  return [
+    text && h('div', { class: 'bubble' }, text),
+    srcs.length > 0 && h('div', { class: 'shots' }, srcs.map(([src, name]) => (plain
+      ? h('span', { class: 'shot' }, h('img', { src, alt: name }))
+      : shotNode(src, name)))),
+  ];
+}
+const userNode = (text, previews) => h('div', { class: 'msg user' }, userParts(text, previews));
+const previewsOf = m => (m?.shots ?? []).filter(s => !s.path).map(s => s.url);
 
 // 点图片看大图：在页面里盖一层显示，不开新标签（主屏幕应用和飞书内置浏览器里新标签会丢登录态）
 function viewImage(src, name) {
@@ -630,14 +736,13 @@ function viewImage(src, name) {
 
 // 回复里提到的本机图片：排在正文下面。文件已经不在了就换成一行说明
 function imageNodes(it) {
-  return (it.images || []).map(p => {
-    const name = p.split('/').pop();
-    const src = `/api/sessions/${encodeURIComponent(state.chat.id)}/image?p=${encodeURIComponent(p)}`;
-    const img = h('img', { src, alt: name, loading: 'lazy' });
-    const btn = h('button', { class: 'shot', type: 'button', 'aria-label': `查看图片 ${name}`, onclick: () => viewImage(src, name) }, img);
-    img.addEventListener('error', () => btn.replaceWith(h('div', { class: 'shot-missing' }, `🖼️ 图片打不开：${name}`)));
-    return btn;
-  });
+  return (it.images || []).map(p => shotNode(shotSrc(p), p.split('/').pop()));
+}
+function shotNode(src, name) {
+  const img = h('img', { src, alt: name, loading: 'lazy' });
+  const btn = h('button', { class: 'shot', type: 'button', 'aria-label': `查看图片 ${name}`, onclick: () => viewImage(src, name) }, img);
+  img.addEventListener('error', () => btn.replaceWith(h('div', { class: 'shot-missing' }, `🖼️ 图片打不开：${name}`)));
+  return btn;
 }
 
 function itemNode(it) {
@@ -663,7 +768,8 @@ const lastAt = items => items.findLast(it => it.at != null)?.at ?? null;
 
 function renderChat() {
   const c = state.chat;
-  const ta = h('textarea', { id: 'msg-input', rows: '1', placeholder: '发消息…', 'aria-label': '消息', oninput: () => {
+  const at = attacher();
+  const ta = h('textarea', { id: 'msg-input', rows: '1', placeholder: '发消息…', 'aria-label': '消息', onpaste: at.onpaste, oninput: () => {
     ta.style.height = 'auto';
     ta.style.height = Math.min(ta.scrollHeight, 140) + 'px';
   } });
@@ -672,7 +778,8 @@ function renderChat() {
       h('header', { class: 'chat-top' },
         h('a', { class: 'icon-btn plain', href: '#/', 'aria-label': '返回会话列表' }, icon('back', 's22 bold')),
         h('div', { id: 'chat-head', class: 'chat-head' }),
-        h('button', { id: 'stop', class: 'stop', type: 'button', hidden: true, onclick: stopTurn }, '停止')),
+        h('button', { id: 'stop', class: 'stop', type: 'button', hidden: true, onclick: stopTurn }, '停止'),
+        h('button', { class: 'icon-btn plain', type: 'button', 'aria-label': '更多操作', onclick: openChatMenu }, icon('more', 's22 dots'))),
       h('nav', { id: 'strip', class: 'strip', 'aria-label': '快速切换会话' })),
     h('p', { id: 'desk-note', class: 'banner', hidden: true }, '这个会话正在电脑上运行：现在发的消息会排队，电脑上跑完后自动发送'),
     h('div', { id: 'msgs', class: 'msgs', onscroll: onMsgsScroll }, h('div', { id: 'older' }), h('div', { id: 'items' }), h('div', { id: 'tail' })),
@@ -680,10 +787,13 @@ function renderChat() {
     h('form', { class: 'composer', onsubmit: e => {
       e.preventDefault();
       const text = ta.value.trim();
-      if (!text) return;
+      const shots = at.take();
+      if (!text && !shots.length) return;
       ta.value = ''; ta.style.height = 'auto';
-      sendText(text);
-    } }, ta, h('button', { class: 'send', type: 'submit', 'aria-label': '发送' }, icon('send', 'bold')))));
+      sendText(text, shots);
+    } }, at.strip, at.input, h('div', { class: 'composer-row' },
+      h('button', { class: 'attach-btn', type: 'button', 'aria-label': '添加图片', onclick: at.pick }, icon('image', 's22')),
+      ta, h('button', { class: 'send', type: 'submit', 'aria-label': '发送' }, icon('send', 'bold'))))));
   $('items').append(...itemNodes(c.items));
   renderHead(); renderStrip(); renderOlder(); renderTail();
   // 上次往上翻着离开的，回来还在那儿；否则到底部
@@ -782,7 +892,7 @@ function renderTail() {
   for (const m of msgs) {
     if (!placed.includes(m)) m.node?.remove();
     else if (!m.node?.isConnected) {
-      m.node = userNode(m.text);
+      m.node = userNode(m.text, previewsOf(m));
       // 服务端回得快的话，「发送中」的气泡刚浮到一半就换成了这个：接着播完，不从头来也不突然停住
       const played = performance.now() - (m.popAt ?? -Infinity);
       if (played < POP_MS) { m.node.classList.add('pop'); m.node.style.animationDelay = `-${Math.round(played)}ms`; }
@@ -799,10 +909,10 @@ function renderTail() {
   const askPop = s.pending && c.askShown !== s.pending.requestId; // 请求卡片也只在刚出现时浮上来
   const failed = msgs.filter(m => m.state === 'failed');
   $('msg-input').placeholder = s.pending ? '发消息，或直接回答上面的请求' : '发消息…';
-  redraw($('tail'), [waiting.map(w => w.slice(0, 2)), failed.map(m => m.id), s.pending, s.status, s.driver], () => [
-    ...waiting.map(([t, tag, m]) => h('div', { class: once(m, 'msg user waiting') }, h('div', { class: 'bubble' }, t), h('span', { class: 'msg-tag' }, tag))),
+  redraw($('tail'), [waiting.map(w => [w[0], w[1], previewsOf(w[2]).length]), failed.map(m => m.id), s.pending, s.status, s.driver], () => [
+    ...waiting.map(([t, tag, m]) => h('div', { class: once(m, 'msg user waiting') }, userParts(t, previewsOf(m)), h('span', { class: 'msg-tag' }, tag))),
     ...failed.map(m => h('button', { class: 'msg user failed', type: 'button', onclick: () => deliver(c.id, m) },
-      h('div', { class: 'bubble' }, m.text), h('span', { class: 'msg-tag' }, '发送失败，点一下重试'))),
+      userParts(m.text, previewsOf(m), true), h('span', { class: 'msg-tag' }, '发送失败，点一下重试'))),
     s.pending && pendingCard(s.pending, askPop),
     s.status === 'running' && h('div', { class: 'working' },
       h('span', { class: 'spinner' }), s.driver === 'desktop' ? '电脑上正在运行…' : '正在运行…'),
@@ -898,9 +1008,10 @@ async function pullNew() {
 }
 
 // 发送后立刻显示自己的气泡；排队的原因由服务端的 notice 事件给出
-function sendText(text) {
+function sendText(text, shots = []) {
   const c = state.chat;
   const m = newMsg(text, 'sending');
+  m.shots = shots; // 带的图片：先传上去，再把路径写进 text
   outboxOf(c.id).msgs.push(m);
   return deliver(c.id, m);
 }
@@ -912,6 +1023,10 @@ async function deliver(id, m) {
   m.state = 'sending';
   renderTail(); scrollBottom();
   try {
+    if (m.shots?.length) {
+      m.text = withShots(m.text, await uploadShots(m.shots));
+      m.shots = [];
+    }
     const r = await api(`/api/sessions/${enc(id)}/messages`, { text: m.text });
     if (r.status === 'answered') forget(box, m); // 当作挂起请求的回答，不会进转录
     m.state = 'sent';
@@ -928,6 +1043,51 @@ async function deliver(id, m) {
   renderTail();
   if (stick) scrollBottom();
   pullNew();
+}
+
+// ---- 归档 ----
+// 归档只是不再列在「最近」里。桌面 App 里看不到 bridge 创建的会话，没法在那边归档，所以这里自己能归档
+
+async function setArchived(id, archived) {
+  try { await api(`/api/sessions/${enc(id)}/archive`, { archived }); }
+  catch (e) { toast((archived ? '归档' : '恢复') + '失败：' + e.message); return false; }
+  scheduleListRefresh(0);
+  return true;
+}
+
+// 聊天页右上角的「更多操作」
+function openChatMenu() {
+  const c = state.chat;
+  const s = c.session;
+  const act = (name, label, sub, run) => h('button', { class: 'pick', type: 'button', onclick: run },
+    h('span', { class: 'avatar white', 'aria-hidden': 'true' }, icon(name)), twoLines(label, sub));
+  openSheet(s.title, h('div', { class: 'sheet-body' }, s.archived
+    ? act('restore', '恢复到「最近」', '重新列在会话列表里', async () => {
+      if (!await setArchived(c.id, false)) return;
+      closeSheet(); toast('已恢复');
+      if (state.chat === c) pullNew();
+    })
+    : act('archive', '归档会话', '不再列在「最近」里；再给它发消息会自己回来', async () => {
+      if (!await setArchived(c.id, true)) return;
+      toast('已归档');
+      if (state.chat === c) location.hash = '#/'; else closeSheet();
+    })), '取消');
+}
+
+// 列表底部的「已归档」：点一行打开会话，点「恢复」放回「最近」
+async function openArchived() {
+  const list = h('div', { class: 'picks' }, h('p', { class: 'muted' }, '加载中…'));
+  openSheet('已归档', h('div', { class: 'sheet-body' }, list));
+  let items;
+  try { items = await api('/api/archived'); } catch { list.replaceChildren(h('p', { class: 'warn' }, '加载失败')); return; }
+  const draw = () => list.replaceChildren(...(items.length ? items.map(s => h('div', { class: 'pick' },
+    h('a', { class: 'pick-main', href: `#/s/${enc(s.id)}` }, avatar(s.project, s.projectDir), twoLines(s.title, [s.project, ago(s.lastAt)].filter(Boolean).join(' · '))),
+    h('button', { class: 'btn text', type: 'button', onclick: async () => {
+      if (!await setArchived(s.id, false)) return;
+      items = items.filter(x => x !== s);
+      if (items.length) draw(); else closeSheet();
+    } }, '恢复'))) : [h('p', { class: 'muted' }, '没有归档的会话')]));
+  draw();
 }
 
 async function stopTurn() {
@@ -965,43 +1125,100 @@ function openProjects() {
     e.preventDefault();
     const dir = dirInput.value.trim().replace(/\/+$/, '');
     if (!dir.startsWith('/')) { toast('请输入绝对路径'); return; }
-    if (!state.extraDirs.includes(dir)) {
-      state.extraDirs.push(dir);
-      localStorage.setItem('bridge.dirs', JSON.stringify(state.extraDirs));
-    }
-    setProject(dir);
+    addProject(dir);
   } }, dirInput, h('button', { class: 'btn dark', type: 'submit' }, '添加'));
-  // 平时只是一个虚线按钮，点了才换成输入框：不让用得少的东西一直占着位置
-  const addBtn = h('button', { class: 'dashed', type: 'button', onclick: () => {
+  // 主要的添加方式是在电脑的文件夹里点选；手动输入路径留给主目录以外的目录，点了才换成输入框
+  const pickBtn = h('button', { class: 'dashed', type: 'button', onclick: () => openFolderPicker() },
+    icon('folder', 's18'), '选择电脑上的文件夹');
+  const addBtn = h('button', { class: 'btn text', type: 'button', onclick: () => {
     addBtn.hidden = true; addForm.hidden = false; dirInput.focus();
-  } }, icon('plus', 's18'), '输入路径，添加其他项目');
+  } }, '手动输入路径');
   openSheet('切换项目', h('div', { class: 'sheet-body' },
     h('div', { class: 'searchbox' }, icon('search', 's18'),
       h('input', { class: 'field', type: 'search', placeholder: '搜索项目', 'aria-label': '搜索项目', oninput: e => draw(e.target.value.trim().toLowerCase()) })),
-    list, addBtn, addForm));
+    list, pickBtn, addBtn, addForm));
 }
 
-// 已经筛选了某个项目就直接输入第一句话；在「全部项目」下先选项目
-function openNewSession() {
+function addProject(dir) {
+  if (!state.extraDirs.includes(dir)) {
+    state.extraDirs.push(dir);
+    localStorage.setItem('bridge.dirs', JSON.stringify(state.extraDirs));
+  }
+  setProject(dir);
+}
+
+// 在电脑的主目录里一层层点进去选文件夹：手机上不用打路径。
+// onPick：选定之后做什么；onBack：点「返回」回到哪儿（不给就是直接关掉）
+function openFolderPicker(onPick = addProject, onBack) {
+  let cur = null, seq = 0;
+  const where = h('div', { class: 'where' }, '正在读取…');
+  const list = h('div', { class: 'picks folders' });
+  const use = h('button', { class: 'btn primary big block', type: 'button', disabled: true,
+    onclick: () => cur && onPick(cur.dir) }, '用这个文件夹');
+  const go = async dir => {
+    const n = ++seq;
+    let r;
+    try { r = await api('/api/dirs' + (dir ? `?dir=${enc(dir)}` : '')); }
+    catch (e) { if (n === seq) toast('打不开：' + e.message); return; }
+    if (n !== seq) return; // 连着点了几下，只认最后一次
+    cur = r;
+    use.disabled = false;
+    where.textContent = shortDir(r.dir);
+    const row = (lead, name, dir, tail) => h('button', { class: 'pick', type: 'button', onclick: () => go(dir) },
+      lead, h('span', { class: 'pick-name' }, name), tail);
+    list.replaceChildren(...[
+      r.parent && row(icon('back', 'faint'), '上一级', r.parent),
+      ...r.dirs.map(d => row(icon('folder', 'faint'), d.name, d.dir, icon('right', 'faint'))),
+      !r.dirs.length && h('p', { class: 'hint' }, '这里面没有文件夹了'),
+      r.more && h('p', { class: 'hint' }, '文件夹太多，只列出了前面一部分'),
+    ].filter(Boolean));
+    list.scrollTop = 0;
+  };
+  openSheet('选择文件夹', h('div', { class: 'sheet-body' }, where, list, use), onBack ? '返回' : '取消', onBack);
+  go('');
+}
+
+// 新项目也从这里开：项目列表末尾能去电脑上选一个还没有会话的文件夹，选完回到这里接着写开场消息。
+// 已经筛选了某个项目就默认用它，点「更换」可以换。init：从选文件夹回来时带上选中的目录和已经写了的开场消息
+function openNewSession(init = {}) {
   const projects = allProjects();
-  if (!projects.length) { toast('还没有项目：先在「切换项目」里添加一个目录'); return; }
-  let dir = state.project;
-  const picks = h('div', { class: 'picks' });
-  const row = p => [avatar(p.name, p.dir), twoLines(p.name, shortDir(p.dir))];
-  const draw = () => picks.replaceChildren(...projects.map(p => h('button', {
-    type: 'button', class: p.dir === dir ? 'pick on' : 'pick', 'aria-pressed': String(p.dir === dir), onclick: () => { dir = p.dir; draw(); },
-  }, row(p), p.dir === dir && icon('check'))));
-  draw();
-  const chosen = projects.find(p => p.dir === dir);
+  let dir = init.dir ?? state.project;
+  if (dir && !projects.some(p => p.dir === dir)) projects.push(emptyProject(dir)); // 刚选的文件夹，还没有会话
+  let choosing = !dir;
   const ta = h('textarea', { rows: '3', placeholder: '第一条消息，说说要做什么', 'aria-label': '开场消息' });
+  ta.value = init.text || '';
+  const at = attacher();
+  ta.addEventListener('paste', at.onpaste);
+  if (init.shots?.length) at.restore(init.shots);
+  const reopen = d => openNewSession({ dir: d, text: ta.value, shots: at.list() });
+  const row = p => [avatar(p.name, p.dir), twoLines(p.name, shortDir(p.dir))];
+  const other = () => h('button', { class: 'pick', type: 'button', onclick: () => openFolderPicker(reopen, () => reopen(dir)) },
+    h('span', { class: 'avatar white', 'aria-hidden': 'true' }, icon('folder')), twoLines('选择其他文件夹', '在电脑上选一个目录，开新项目'), icon('right', 'faint'));
+  const picks = h('div', { class: 'picks' });
+  const project = h('div', { class: 'new-project' });
+  const draw = () => {
+    const chosen = projects.find(p => p.dir === dir);
+    if (!choosing && chosen) {
+      project.replaceChildren(h('div', { class: 'pick on' }, h('span', { class: 'pick-main' }, row(chosen)),
+        h('button', { class: 'btn text', type: 'button', onclick: () => { choosing = true; draw(); } }, '更换')));
+      return;
+    }
+    picks.replaceChildren(...projects.map(p => h('button', {
+      type: 'button', class: p.dir === dir ? 'pick on' : 'pick', 'aria-pressed': String(p.dir === dir), onclick: () => { dir = p.dir; draw(); },
+    }, row(p), p.dir === dir && icon('check'))));
+    // 「选择其他文件夹」放在滚动的列表外面：项目再多它也一直看得见
+    project.replaceChildren(...[h('label', {}, '选择项目'), projects.length && picks, other()].filter(Boolean));
+  };
+  draw();
   const go = h('button', { class: 'btn primary big block', type: 'submit' }, '开始');
   openSheet('新会话', h('form', { class: 'new sheet-body', onsubmit: async e => {
     e.preventDefault();
-    const text = ta.value.trim();
+    const typed = ta.value.trim();
     if (!dir) { toast('先选一个项目'); return; }
-    if (!text) return;
+    if (!typed && !at.list().length) return;
     go.disabled = true;
     try {
+      const text = withShots(typed, await uploadShots(at.list()));
       const r = await api('/api/sessions', { projectDir: dir, text });
       // 开场消息也要等一会儿才进转录，先记着，免得打开是空白
       outboxOf(r.sessionId).msgs.push(newMsg(text, 'sent'));
@@ -1011,8 +1228,8 @@ function openNewSession() {
       toast('创建失败：' + err.message);
     }
   } },
-    chosen ? h('div', { class: 'pick on' }, row(chosen)) : [h('label', {}, '选择项目'), picks],
-    h('label', {}, '开场消息'), ta, go), '取消');
+    project, h('label', {}, '开场消息'), ta, at.strip, at.input,
+    h('button', { class: 'btn text attach-text', type: 'button', onclick: at.pick }, icon('image', 's18'), '添加图片'), go), '取消');
 }
 
 function uaName(ua) {

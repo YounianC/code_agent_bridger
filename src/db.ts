@@ -38,6 +38,8 @@ export class Registry {
     // 消息来源：网页发起的轮次不往飞书推正文。老库补列，老数据按飞书算
     const qcols = (this.db.prepare('PRAGMA table_info(queue)').all() as any[]).map(c => c.name);
     if (!qcols.includes('origin')) this.db.exec("ALTER TABLE queue ADD COLUMN origin TEXT NOT NULL DEFAULT 'feishu'");
+    // 在 bridge 里归档（不列在「最近」里）的时间。和 state 的 archived 不是一回事：那个管收不收消息，这个只管列不列
+    if (!cols.includes('hidden_at')) this.db.exec('ALTER TABLE sessions ADD COLUMN hidden_at INTEGER');
     // 手机网页的已登录设备：只存 Cookie 的哈希
     this.db.exec(`CREATE TABLE IF NOT EXISTS web_devices (
       token_hash TEXT PRIMARY KEY, user_agent TEXT NOT NULL,
@@ -102,6 +104,15 @@ export class Registry {
     const sets = keys.map(k => `${COLS[k]} = ?`).join(', ');
     this.db.prepare(`UPDATE sessions SET ${sets} WHERE session_id = ?`)
       .run(...keys.map(k => patch[k] as any), id);
+  }
+
+  /** 在 bridge 里归档 / 恢复一个会话（at 为 null 是恢复） */
+  setHidden(id: string, at: number | null): void {
+    this.db.prepare('UPDATE sessions SET hidden_at = ? WHERE session_id = ?').run(at, id);
+  }
+
+  hiddenIds(): Set<string> {
+    return new Set((this.db.prepare('SELECT session_id FROM sessions WHERE hidden_at IS NOT NULL').all() as any[]).map(r => r.session_id));
   }
 
   listSessions(states?: SessionState[]): SessionRow[] {

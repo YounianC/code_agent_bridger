@@ -25,6 +25,7 @@ export interface SessionView {
   lastAt: number;            // 最后一次对话时间（epoch ms）
   queued: number;
   pending: PendingView | null;
+  archived: boolean;         // 在 bridge 里归档了（桌面 App 里的归档不算，那个要在桌面上恢复）
 }
 
 export interface SessionGroups {
@@ -32,9 +33,13 @@ export interface SessionGroups {
   running: SessionView[];
   pinned: SessionView[];
   recent: SessionView[];
+  archived: number;          // 在 bridge 里归档了多少个，页面据此决定显不显示「已归档」入口
 }
 
 export interface ProjectItem { dir: string; name: string; sessions: number; running: number; pending: number }
+
+/** 选项目目录时看到的一层：当前目录、上一级（已经在主目录就是 null）、里面的子文件夹 */
+export interface DirListing { dir: string; parent: string | null; dirs: Array<{ name: string; dir: string }>; more: boolean }
 
 export interface HistoryResponse extends HistoryPage {
   queued: string[];
@@ -61,6 +66,12 @@ export class BadRequestError extends Error {}
 export interface WebBackend {
   listSessions(project?: string): SessionGroups;
   listProjects(): ProjectItem[];
+  /** 列出电脑上某个目录里的子文件夹，不传就是主目录；主目录以外的抛 BadRequestError */
+  browseDirs(dir?: string): DirListing;
+  /** 在 bridge 里归档了的会话，最近聊过的在前 */
+  listArchived(): SessionView[];
+  /** 归档（不再列在「最近」里）或恢复；会话不存在返回 false */
+  archive(sessionId: string, archived: boolean): boolean;
   getSession(sessionId: string): SessionView | null;
   /** 会话不存在抛 NotFoundError。notices：拉增量时也带上系统提示（页面留着旧内容、重新打开会话时用） */
   history(sessionId: string, q: { before?: number; after?: number; notices?: boolean }): HistoryResponse;
@@ -74,6 +85,8 @@ export interface WebBackend {
   subscribe(listener: (ev: WebEvent) => void): () => void;
   setPageVisible(visible: boolean): void;
   onDeviceLogin(userAgent: string): void;
+  /** 存下网页发来的一张图片，返回本机路径（页面把它写进消息里）；不是图片抛 BadRequestError */
+  saveUpload(data: Buffer): string;
   /** 回复里提到的本机图片：校验通过返回要发送的文件路径；不是这个会话提到过的图片抛 NotFoundError */
   image(sessionId: string, file: string): string;
 }

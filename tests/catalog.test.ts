@@ -50,3 +50,15 @@ test('preview is refreshed when the transcript changes', () => {
   fs.utimesSync(p, new Date(), new Date(Date.now() + 5000)); // 确保 mtime 变化
   expect(cat.preview(cat.scan()[0])).toBe('新回答');
 });
+
+test('recent leaves out sessions hidden in the bridge, the same way as ones archived on the desktop', () => {
+  const { cat, write, reg } = setup();
+  const p = write('-w-alpha', 'a1', [user('任务A'), asst('好')]);
+  write('-w-alpha', 'b1', [user('任务B'), asst('好')]);
+  expect(cat.recent().map(f => f.sessionId).sort()).toEqual(['a1', 'b1']);
+  reg.upsertSession({ sessionId: 'a1', projectDir: '/w/alpha', transcriptPath: p, now: 1 });
+  reg.setHidden('a1', 5);
+  expect(cat.recent().map(f => f.sessionId)).toEqual(['b1']); // 不缓存：点了归档马上生效
+  reg.setHidden('a1', null);
+  expect(cat.recent().map(f => f.sessionId).sort()).toEqual(['a1', 'b1']);
+});

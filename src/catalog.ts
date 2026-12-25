@@ -94,12 +94,13 @@ export class SessionCatalog {
     return this.archivedCache.ids;
   }
 
-  // 「最近」里列哪些，飞书和手机网页共用：去掉桌面上归档了的，取最近改过的 RECENT_MAX 个，
+  // 「最近」里列哪些，飞书和手机网页共用：去掉归档了的（桌面 App 里归档的，和在 bridge 里归档的），取最近改过的 RECENT_MAX 个，
   // 再去掉没有任何真实对话的空白会话（新建 / 切换 tab 产生），按最后一次对话时间排序。
   // 归档了的只是不列在这里：正在跑或等处理的照样显示在各自的分组里，知道 id 也照样能打开
   recent(files: TranscriptFile[] = this.scan()): TranscriptFile[] {
     const archived = this.archivedIds();
-    return files.filter(f => !archived.has(f.sessionId)).slice(0, RECENT_MAX)
+    const hidden = this.d.reg.hiddenIds(); // bridge 自己的归档直接读库，不缓存：点了马上生效
+    return files.filter(f => !archived.has(f.sessionId) && !hidden.has(f.sessionId)).slice(0, RECENT_MAX)
       .filter(f => this.titleOf(f) != null)
       .sort((a, b) => this.lastTalkAt(b) - this.lastTalkAt(a));
   }

@@ -30,6 +30,8 @@ h1, h2, p { margin: 0; }
 /* 图标 */
 .icon { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .icon.bold { stroke-width: 2.4; }
+.icon.dots { stroke-width: 3; }
+.icon.faint { color: var(--muted); }
 .icon.s18 { width: 18px; height: 18px; }
 .icon.s16 { width: 16px; height: 16px; }
 .icon.s14 { width: 14px; height: 14px; }
@@ -100,6 +102,7 @@ h1, h2, p { margin: 0; }
 .badge { padding: 0 6px; border-radius: 9px; background: var(--amber); color: #fff; font-size: 11px; line-height: 16px; }
 .card { background: var(--card); border-radius: 18px; overflow: hidden; }
 .row { display: flex; align-items: center; gap: 12px; padding: 10px 14px; }
+button.row { width: 100%; text-align: left; }
 .row + .row { position: relative; }
 .row + .row::before { content: ""; position: absolute; left: 66px; right: 0; top: 0; height: 1px; background: var(--line); }
 .row-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
@@ -185,6 +188,12 @@ button.msg { width: 100%; }
 .shot { display: block; margin-top: 10px; align-self: flex-start; max-width: 100%; }
 .shot img { display: block; max-width: 100%; max-height: 320px; border-radius: 12px; }
 .shot-missing { margin-top: 8px; font-size: 13px; color: var(--muted); }
+/* 自己发的图片：靠右排在文字气泡下面 */
+.msg.user .shots { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 78%; }
+.msg.user .bubble + .shots { margin-top: 6px; }
+.msg.user .shot { margin-top: 0; }
+.msg.user .shot img { max-height: 160px; }
+.msg.waiting .shot img { opacity: .6; }
 .viewer { position: fixed; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center; background: rgba(18, 21, 28, .92); overflow: auto; }
 .viewer img { max-width: 100%; max-height: 100%; }
 .md { word-break: break-word; }
@@ -218,9 +227,17 @@ button.msg { width: 100%; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
 .composer {
-  flex: none; display: flex; align-items: flex-end; gap: 8px; padding: 10px 12px calc(14px + env(safe-area-inset-bottom));
+  flex: none; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px calc(14px + env(safe-area-inset-bottom));
   background: var(--card); border-top: 1px solid var(--line-2);
 }
+.composer-row { display: flex; align-items: flex-end; gap: 8px; }
+.attach-btn { width: 40px; height: 44px; flex: none; display: flex; align-items: center; justify-content: center; border-radius: 50%; color: var(--text-2); }
+/* 待发送的图片：一排小图，右上角的叉移除 */
+.attach { display: flex; gap: 10px; padding: 6px 6px 0 2px; overflow-x: auto; scrollbar-width: none; }
+.attach-item { position: relative; flex: none; }
+.attach-item img { display: block; width: 64px; height: 64px; object-fit: cover; border-radius: 12px; }
+.attach-x { position: absolute; top: -6px; right: -6px; width: 24px; height: 24px; border-radius: 50%; background: var(--dark); color: #fff; font-size: 15px; line-height: 24px; text-align: center; }
+.attach-text { align-self: flex-start; display: flex; align-items: center; gap: 6px; }
 .composer textarea {
   flex: 1; min-width: 0; min-height: 44px; padding: 11px 16px; border: 0; border-radius: 22px; background: var(--bg);
   resize: none; font-size: 16px; line-height: 22px; outline: none;
@@ -228,6 +245,9 @@ button.msg { width: 100%; }
 .send { width: 44px; height: 44px; flex: none; display: flex; align-items: center; justify-content: center; border-radius: 50%; background: var(--primary); color: #fff; }
 
 /* 底部弹层 */
+/* 弹层开着时底下的页面不跟着滚：弹层里的列表滑到头，再滑也不会带动后面的会话列表 */
+html:has(#sheet-root .overlay) { overflow: hidden; }
+.overlay, .sheet, .picks { overscroll-behavior: contain; }
 .overlay { position: fixed; inset: 0; z-index: 10; display: flex; align-items: flex-end; justify-content: center; background: rgba(18, 21, 28, .5); }
 .sheet {
   width: 100%; max-width: 560px; max-height: 86dvh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
@@ -243,11 +263,22 @@ button.msg { width: 100%; }
 .picks { display: flex; flex-direction: column; }
 .pick { display: flex; align-items: center; gap: 12px; width: 100%; padding: 9px 10px; border-radius: 14px; text-align: left; }
 .pick.on { background: var(--primary-soft); }
+.pick-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; }
+.pick > .btn.text { flex: none; padding: 0 8px; }
 .pick > .icon { color: var(--primary-ink); stroke-width: 2.6; }
 .pick .row-sub { color: var(--muted); }
 .pick.on .row-sub { color: var(--text-2); }
 .new .picks { max-height: 34dvh; overflow-y: auto; } /* 项目多时列表自己滚动，输入框留在屏幕里 */
 .new .pick { flex: none; }
+.new-project { display: contents; }
+.new .pick > .icon.faint { color: var(--muted); stroke-width: 2; }
+/* 选文件夹：列表自己滚动，当前位置和「用这个文件夹」一直留在屏幕里 */
+.where { padding: 10px 14px; border-radius: 14px; background: var(--bg); font-size: 14px; font-weight: 600; word-break: break-all; }
+.folders { height: 46dvh; overflow-y: auto; }
+.folders .pick { flex: none; min-height: 44px; }
+.folders .pick > .icon { color: var(--muted); stroke-width: 2; }
+.folders .hint { padding: 12px 10px; }
+.pick-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
 .dashed {
   display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; height: 48px; flex: none;
   border: 1.5px dashed #B9BFCC; border-radius: 14px; color: var(--text-2); font-size: 15px; font-weight: 500;

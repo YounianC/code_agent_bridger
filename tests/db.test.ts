@@ -98,3 +98,19 @@ test('web devices: add, touch, list newest first, delete, clear', () => {
   r.clearWebDevices();
   expect(r.listWebDevices()).toEqual([]);
 });
+
+test('hiding a session is kept apart from its delivery state; an old database gets the column', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-db-'));
+  const file = path.join(dir, 'db.sqlite');
+  let reg = new Registry(file);
+  reg.upsertSession({ sessionId: 's1', projectDir: '/w/a', transcriptPath: '/t/s1.jsonl', now: 1 });
+  reg.upsertSession({ sessionId: 's2', projectDir: '/w/a', transcriptPath: '/t/s2.jsonl', now: 1 });
+  expect([...reg.hiddenIds()]).toEqual([]);
+  reg.setHidden('s1', 123);
+  expect([...reg.hiddenIds()]).toEqual(['s1']);
+  expect(reg.getSession('s1')!.state).toBe('local-active'); // 只是不列出来，收不收消息是另一回事
+  reg = new Registry(file); // 重启后还在
+  expect([...reg.hiddenIds()]).toEqual(['s1']);
+  reg.setHidden('s1', null);
+  expect([...reg.hiddenIds()]).toEqual([]);
+});

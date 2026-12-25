@@ -11,6 +11,7 @@ import { BadRequestError, NotFoundError, type PermissionAnswer, type WebBackend,
 
 const COOKIE = 'bridge_device';
 const MAX_BODY = 1_000_000;
+const MAX_UPLOAD = 10 * 1024 * 1024; // 一张图片的上限；页面发之前会先压小，正常远用不到
 const MAX_TEXT = 20_000;
 const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const MIME: Record<string, string> = {
@@ -22,7 +23,7 @@ const IMAGE_MIME: Record<string, string> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp',
 };
 const SECURITY_HEADERS = {
-  'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
 };
@@ -60,6 +61,20 @@ function parseCookies(header: string | undefined): Record<string, string> {
     if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
   }
   return out;
+}
+
+// 原样读完请求体（上传图片用）
+function readRaw(req: http.IncomingMessage, max: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []; let size = 0;
+    req.on('data', (c: Buffer) => {
+      size += c.length;
+      if (size > max) { chunks.length = 0; reject(new TooLargeError()); return; } // 和 readJson 一样：丢弃但读完
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
 }
 
 // 请求体必须是 JSON 对象；空的当作 {}
@@ -321,6 +336,8 @@ export class WebServer {
       if (p === '/api/events') return this.openStream(req, res, cookie!);
       if (p === '/api/sessions') return this.json(res, 200, b.listSessions(url.searchParams.get('project') || undefined));
       if (p === '/api/projects') return this.json(res, 200, b.listProjects());
+      if (p === '/api/dirs') return this.json(res, 200, b.browseDirs(url.searchParams.get('dir') || undefined));
+      if (p === '/api/archived') return this.json(res, 200, b.listArchived());
       if (p === '/api/devices') return this.json(res, 200, auth.devices(cookie));
       const im = /^\/api\/sessions\/([^/]+)\/image$/.exec(p);
       if (im) {
@@ -348,6 +365,12 @@ export class WebServer {
       return this.json(res, 404, { error: 'not found' });
     }
 
+    if (p === '/api/uploads') {
+      if (!String(req.headers['content-type'] ?? '').startsWith('image/')) return this.json(res, 415, { error: 'image only' });
+      const data = await readRaw(req, MAX_UPLOAD);
+      if (!auth.verify(cookie)) { res.removeHeader('Set-Cookie'); return this.json(res, 401, { error: 'unauthorized' }); }
+      return this.json(res, 200, { path: b.saveUpload(data) });
+    }
     const body = await readBody();
     if (!body) return;
     // 等请求体的时候设备可能已被注销，再确认一次：否则被注销的设备能靠事先挂着的请求继续操作
@@ -378,9 +401,14 @@ export class WebServer {
       if (typeof body.projectDir !== 'string' || !body.projectDir.trim()) throw new BadRequestError('缺少项目目录');
       return this.json(res, 200, await b.newSession(body.projectDir.trim(), requireText(body)));
     }
-    const sm = /^\/api\/sessions\/([^/]+)\/(messages|stop)$/.exec(p);
+    const sm = /^\/api\/sessions\/([^/]+)\/(messages|stop|archive)$/.exec(p);
     if (sm) {
       const id = decodeSegment(sm[1]);
+      if (sm[2] === 'archive') {
+        if (typeof body.archived !== 'boolean') throw new BadRequestError('缺少 archived');
+        if (!b.archive(id, body.archived)) throw new NotFoundError('会话不存在');
+        return this.json(res, 200, { ok: true });
+      }
       if (sm[2] === 'stop') return this.json(res, 200, { message: b.stop(id) });
       return this.json(res, 200, await b.sendMessage(id, requireText(body)));
     }
