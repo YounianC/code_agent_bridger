@@ -62,8 +62,8 @@ export interface WebBackend {
   listSessions(project?: string): SessionGroups;
   listProjects(): ProjectItem[];
   getSession(sessionId: string): SessionView | null;
-  /** 会话不存在抛 NotFoundError */
-  history(sessionId: string, q: { before?: number; after?: number }): HistoryResponse;
+  /** 会话不存在抛 NotFoundError。notices：拉增量时也带上系统提示（页面留着旧内容、重新打开会话时用） */
+  history(sessionId: string, q: { before?: number; after?: number; notices?: boolean }): HistoryResponse;
   /** 会话不存在抛 NotFoundError */
   sendMessage(sessionId: string, text: string): Promise<SendResult>;
   /** 目录不合法抛 BadRequestError */

@@ -30,11 +30,22 @@ test('the real web/ directory and vendored libraries are served with the right t
     expect(res.headers.get('content-type'), p).toContain(type);
   }
   const html = await (await get('/')).text();
-  expect(html).toContain('<script type="module" src="/app.js">');
+  const v = /<script type="module" src="(\/v\/[\w-]+)\/app\.js">/.exec(html)?.[1]; // 服务端把引用改成了带版本的地址
+  expect(v).toBeTruthy();
   expect(html).not.toMatch(/<script(?![^>]*src=)/); // CSP 不允许内联脚本
   const app = await (await get('/app.js')).text();
   const imports = [...app.matchAll(/^import .* from '(.+)';$/gm)].map(m => m[1]);
-  expect(imports).toEqual(['/vendor/marked.js', '/vendor/purify.js']);
+  // 相对地址：app.js 从带版本的地址加载时，它引用的模块也跟着落在同一个版本下面
+  expect(imports).toEqual(['./vendor/marked.js', './vendor/purify.js', './stamp.js']);
+  // 页面里先声明要用到的模块：不然要等 app.js 下完、解析完才知道去取，多等一个来回
+  for (const m of ['./app.js', ...imports]) {
+    const url = v + m.slice(1);
+    expect(html, m).toContain(`<link rel="modulepreload" href="${url}">`);
+    const res = await get(url);
+    expect(res.headers.get('content-type'), m).toContain('text/javascript');
+    expect(res.headers.get('cache-control'), m).toContain('immutable');
+  }
+  expect(html).toContain(`<link rel="stylesheet" href="${v}/style.css">`);
   expect((await (await get('/vendor/marked.js')).text())).toContain('export');
   expect(JSON.parse(await (await get('/manifest.webmanifest')).text()).display).toBe('standalone');
 });

@@ -1285,11 +1285,11 @@ export class BridgeDaemon {
     return this.ensureRegistered(sessionId) ? this.viewOf(sessionId) : null;
   }
 
-  webHistory(sessionId: string, q: { before?: number; after?: number }): HistoryResponse {
+  webHistory(sessionId: string, q: { before?: number; after?: number; notices?: boolean }): HistoryResponse {
     if (!this.ensureRegistered(sessionId)) throw new NotFoundError('会话不存在');
     const row = this.reg.getSession(sessionId)!;
-    // 系统提示只跟首屏走：增量和往前翻页不重复带
-    const notice = q.before == null && q.after == null ? this.interruptedNotice(sessionId) : null;
+    // 系统提示跟着「打开会话」走：首屏，或页面留着旧内容、重新打开时拉的那次增量。平常的增量和往前翻页不重复带
+    const notice = q.before == null && (q.after == null || q.notices) ? this.interruptedNotice(sessionId) : null;
     const page = readHistory(row.transcriptPath, q);
     for (const it of page.items) {
       if (it.kind !== 'assistant') continue;

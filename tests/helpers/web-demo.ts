@@ -27,6 +27,10 @@ const emit = (ev: WebEvent) => { for (const l of listeners) l(ev); };
 function add(id: string, title: string, projectDir: string, minutesAgo: number, items: HistoryItem[],
   extra: Partial<SessionView> & { pinned?: boolean } = {}) {
   const { pinned, ...view } = extra;
+  // 条目的时间从最后一次对话往前排：每条隔 1 分钟，每 7 条隔半天，聊天里能看到时间行（含跨天的）。
+  // 7 和每页 30 条错开：往前翻页时，接缝处有的要标时间、有的不用
+  let at = now - minutesAgo * 60_000;
+  for (let i = items.length - 1; i >= 0; i--) { items[i].at = at; at -= (items.length - i) % 7 === 0 ? 12 * 3600_000 : 60_000; }
   const last = [...items].reverse().find(i => i.kind === 'assistant') as { text: string } | undefined;
   sessions.set(id, {
     pinned, items, queued: [], run: 0,
@@ -38,11 +42,11 @@ function add(id: string, title: string, projectDir: string, minutesAgo: number, 
   });
 }
 
-const u = (text: string): HistoryItem => ({ kind: 'user', text, at: now });
-const a = (text: string, images?: string[]): HistoryItem => ({ kind: 'assistant', text, at: now, ...(images ? { images } : {}) });
+const u = (text: string): HistoryItem => ({ kind: 'user', text, at: Date.now() });
+const a = (text: string, images?: string[]): HistoryItem => ({ kind: 'assistant', text, at: Date.now(), ...(images ? { images } : {}) });
 const demoImage = path.join(root, 'web', 'icon-180.png');       // 借用仓库里现成的图片
 const goneImage = path.join(root, 'web', 'deleted-chart.png');  // 不存在：演示图片打不开的样子
-const t = (...steps: string[]): HistoryItem => ({ kind: 'tools', steps, at: now });
+const t = (...steps: string[]): HistoryItem => ({ kind: 'tools', steps, at: Date.now() });
 
 const permission: PendingView = { requestId: 'r_demo_1', kind: 'permission', toolName: 'Bash', preview: 'rm -rf dist && npm run build' };
 const choice: PendingView = {
@@ -158,11 +162,11 @@ const backend: WebBackend = {
   history(id, q) {
     const s = get(id);
     const n = s.items.length;
-    if (q.after != null) return { items: s.items.slice(q.after), startCursor: q.after, endCursor: n, queued: s.queued, notices: [], session: s.view };
     const end = q.before ?? n;
     const start = Math.max(0, end - PAGE);
     // 演示：s-long 首屏带一条「重启中断」提示，用来检查页面会把 notices 显示成灰字
     const notices = q.before == null && id === 's-long' ? ['⚠️ daemon 重启，上一轮已中断，可重发消息'] : [];
+    if (q.after != null) return { items: s.items.slice(q.after), startCursor: q.after, endCursor: n, queued: s.queued, notices: q.notices ? notices : [], session: s.view };
     return { items: s.items.slice(start, end), startCursor: start, endCursor: end, queued: s.queued, notices, session: s.view };
   },
   async sendMessage(id, text) {

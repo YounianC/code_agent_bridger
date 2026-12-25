@@ -17,6 +17,7 @@ const view: SessionView = {
 let server: WebServer, auth: WebAuth, port: number, calls: any[], visible: boolean[], listeners: Set<(ev: WebEvent) => void>;
 let answerOk = true;
 let logs: string[] = [];
+let staticRoot = '';
 
 function fakeBackend(): WebBackend {
   return {
@@ -44,10 +45,10 @@ function fakeBackend(): WebBackend {
 }
 
 type Res = { status: number; headers: http.IncomingHttpHeaders; text: string; json: any };
-function call(method: string, p: string, o: { body?: unknown; cookie?: string; origin?: string | null; host?: string } = {}): Promise<Res> {
+function call(method: string, p: string, o: { body?: unknown; cookie?: string; origin?: string | null; host?: string; headers?: Record<string, string> } = {}): Promise<Res> {
   return new Promise((resolve, reject) => {
     const data = o.body === undefined ? undefined : JSON.stringify(o.body);
-    const headers: Record<string, string> = { host: o.host ?? `127.0.0.1:${port}` };
+    const headers: Record<string, string> = { host: o.host ?? `127.0.0.1:${port}`, ...o.headers };
     if (data !== undefined) headers['content-type'] = 'application/json';
     if (method === 'POST' && o.origin !== null) headers.origin = o.origin ?? `http://127.0.0.1:${port}`;
     if (o.cookie) headers.cookie = o.cookie;
@@ -75,6 +76,7 @@ async function login(host?: string): Promise<{ cookie: string; setCookie: string
 
 beforeEach(async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-web-'));
+  staticRoot = dir;
   fs.mkdirSync(path.join(dir, 'web'));
   fs.writeFileSync(path.join(dir, 'web', 'index.html'), '<!doctype html><title>Bridge</title>');
   fs.writeFileSync(path.join(dir, 'secret.txt'), 'top secret');
@@ -99,6 +101,78 @@ test('static files are public with security headers; the API needs a login', asy
   expect((await call('GET', '/vendor/lib.js')).text).toContain('export const x');
   expect((await call('GET', '/..%2fsecret.txt')).status).toBe(404);
   expect((await call('GET', '/api/sessions')).status).toBe(401);
+});
+
+test('an unchanged static file is answered with 304; a changed one is sent again', async () => {
+  const first = await call('GET', '/vendor/lib.js');
+  const etag = String(first.headers.etag);
+  expect(etag).toMatch(/^"[\w-]+"$/);
+  expect(first.headers['cache-control']).toBe('no-cache'); // 可以存，但每次都要来问一声
+  expect((await call('GET', '/')).headers.etag).not.toBe(etag);
+
+  const same = await call('GET', '/vendor/lib.js', { headers: { 'if-none-match': etag } });
+  expect(same.status).toBe(304);
+  expect(same.text).toBe('');
+  expect(same.headers.etag).toBe(etag);
+  expect(same.headers['x-content-type-options']).toBe('nosniff');
+  // 中间的代理压缩后会把指纹改成弱校验的写法，也可能一次带好几个
+  expect((await call('GET', '/vendor/lib.js', { headers: { 'if-none-match': `"other", W/${etag}` } })).status).toBe(304);
+  expect((await call('GET', '/vendor/lib.js', { headers: { 'if-none-match': '"other"' } })).status).toBe(200);
+
+  fs.writeFileSync(path.join(staticRoot, 'lib.js'), 'export const x = 2;');
+  const changed = await call('GET', '/vendor/lib.js', { headers: { 'if-none-match': etag } });
+  expect(changed.status).toBe(200);
+  expect(changed.text).toContain('x = 2');
+  expect(changed.headers.etag).not.toBe(etag);
+});
+
+test('the page points at versioned file addresses that can be cached for good; a change gives new addresses', async () => {
+  const page = '<!doctype html><link rel="stylesheet" href="/style.css"><script type="module" src="/vendor/lib.js"></script><link rel="icon" href="/icon.svg">';
+  fs.writeFileSync(path.join(staticRoot, 'web', 'index.html'), page);
+  fs.writeFileSync(path.join(staticRoot, 'web', 'style.css'), 'body{}');
+  const html = await call('GET', '/');
+  const id = /src="\/v\/([\w-]+)\/vendor\/lib\.js"/.exec(html.text)?.[1];
+  expect(id).toBeTruthy();
+  expect(html.text).toContain(`href="/v/${id}/style.css"`);
+  expect(html.text).toContain('href="/icon.svg"'); // 图标不带版本：地址写在主屏幕图标里，不能变
+  expect(html.headers['cache-control']).toBe('no-cache'); // 页面本身每次都来问，才能拿到新地址
+
+  // 带版本的地址内容永远不变，让浏览器和中间的代理放心长期缓存，连问都不用问
+  const lib = await call('GET', `/v/${id}/vendor/lib.js`);
+  expect(lib.status).toBe(200);
+  expect(lib.text).toContain('x = 1');
+  expect(lib.headers['content-type']).toContain('text/javascript');
+  expect(lib.headers['cache-control']).toBe('public, max-age=31536000, immutable');
+  expect((await call('GET', `/v/${id}/style.css`)).headers['cache-control']).toContain('immutable');
+  expect((await call('GET', `/v/${id}/..%2f..%2fsecret.txt`)).status).toBe(404);
+  expect((await call('GET', `/v/${id}/nope.js`)).status).toBe(404);
+
+  fs.writeFileSync(path.join(staticRoot, 'lib.js'), 'export const x = 2;');
+  const next = /src="\/v\/([\w-]+)\/vendor\/lib\.js"/.exec((await call('GET', '/')).text)?.[1];
+  expect(next).toBeTruthy();
+  expect(next).not.toBe(id);
+  expect((await call('GET', `/v/${next}/vendor/lib.js`)).text).toContain('x = 2');
+  // 旧地址还能用（开着的旧页面可能晚一步才来取），但给的是现在的内容，所以不许缓存
+  const stale = await call('GET', `/v/${id}/vendor/lib.js`);
+  expect(stale.text).toContain('x = 2');
+  expect(stale.headers['cache-control']).toBe('no-store');
+});
+
+test('the event stream says which version of the page is current, and again when it changes', async () => {
+  fs.writeFileSync(path.join(staticRoot, 'web', 'index.html'), '<!doctype html><script type="module" src="/vendor/lib.js"></script>');
+  const idOf = async () => /src="\/v\/([\w-]+)\//.exec((await call('GET', '/')).text)![1];
+  const first = await idOf();
+  const { cookie } = await login();
+  const chunks: string[] = [];
+  const req = http.get({ host: '127.0.0.1', port, path: '/api/events', headers: { cookie } }, res => { res.on('data', c => chunks.push(String(c))); });
+  await new Promise(r => setTimeout(r, 50));
+  expect(chunks.join('')).toContain(`data: {"type":"hello","build":"${first}"}\n\n`);
+  fs.writeFileSync(path.join(staticRoot, 'lib.js'), 'export const x = 3;');
+  const second = await idOf();
+  expect(second).not.toBe(first);
+  await new Promise(r => setTimeout(r, 80)); // 不用重连：开着的页面也会收到
+  expect(chunks.join('')).toContain(`data: {"type":"hello","build":"${second}"}\n\n`);
+  req.destroy();
 });
 
 test('a session image is served to a logged-in device only, with an image content type', async () => {
@@ -162,6 +236,8 @@ test('routes map onto the backend; errors become 400 / 404 / 409', async () => {
   expect((await call('POST', '/api/sessions/s1/stop', { cookie, body: {} })).json).toEqual({ message: '已请求终止' });
   expect((await call('GET', '/api/sessions/s1/history?after=10', { cookie })).json.endCursor).toBe(10);
   expect(calls).toContainEqual(['history', 's1', { before: undefined, after: 10 }]);
+  await call('GET', '/api/sessions/s1/history?after=10&notices=1', { cookie }); // 从缓存重新打开会话：增量之外还要当前的系统提示
+  expect(calls).toContainEqual(['history', 's1', { before: undefined, after: 10, notices: true }]);
   expect((await call('GET', '/api/sessions/nope/history', { cookie })).status).toBe(404);
   expect((await call('GET', '/api/sessions/nope', { cookie })).status).toBe(404);
   expect((await call('GET', '/api/sessions/s1', { cookie })).json.title).toBe('修复登录超时');

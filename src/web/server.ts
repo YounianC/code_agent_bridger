@@ -1,5 +1,6 @@
 // 手机网页服务：静态页面 + JSON 接口 + SSE 事件流。只监听 127.0.0.1，由公网隧道指向它。
 // 与 8747 上的 hook/权限接口严格分开：那边没有鉴权，绝不能暴露。
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -38,6 +39,11 @@ export function vendorFiles(root: string): Record<string, string> {
     '/vendor/marked.js': path.join(nm, 'marked', 'lib', 'marked.esm.js'),
     '/vendor/purify.js': path.join(nm, 'dompurify', 'dist', 'purify.es.mjs'),
   };
+}
+
+// 浏览器带来的指纹里有没有这一个。可能一次带好几个；经过代理压缩后会变成弱校验的写法（W/ 开头），内容还是那份
+function etagMatches(header: string | undefined, etag: string): boolean {
+  return !!header && header.split(',').some(t => t.trim().replace(/^W\//, '') === etag);
 }
 
 class TooLargeError extends Error {}
@@ -105,6 +111,8 @@ export class WebServer {
   private heartbeat: NodeJS.Timeout;
   private publicHost: string | null = null;
   private staticDir: string;
+  private build = { sig: '', id: '' }; // 页面文件的版本，见 buildId
+  private announced: string;           // 最近一次告诉各个页面的版本
 
   constructor(private o: WebServerOpts) {
     this.staticDir = path.resolve(o.staticDir);
@@ -127,9 +135,38 @@ export class WebServer {
         else res.end();
       });
     });
-    this.heartbeat = setInterval(() => { for (const s of this.streams.keys()) s.write(': ping\n\n'); }, o.heartbeatMs ?? 25_000);
+    this.announced = this.buildId();
+    this.heartbeat = setInterval(() => {
+      for (const s of this.streams.keys()) s.write(': ping\n\n');
+      // 页面文件换了（改 web/ 下的文件不用重启 daemon）：告诉开着的页面，它们会自己刷新
+      const id = this.buildId();
+      if (id !== this.announced) { this.announced = id; for (const s of this.streams.keys()) s.write(this.hello(id)); }
+    }, o.heartbeatMs ?? 25_000);
     this.heartbeat.unref?.();
   }
+
+  // 页面文件的版本：全部静态文件内容的指纹，任何一个文件变了它就变。
+  // 每次只看文件的修改时间和大小，变了才重新读内容算指纹
+  private buildId(): string {
+    const files: [string, string][] = Object.entries(this.o.vendor);
+    try { for (const n of fs.readdirSync(this.staticDir)) files.push([n, path.join(this.staticDir, n)]); } catch { /* 目录不在：只算库文件 */ }
+    files.sort((a, b) => (a[0] < b[0] ? -1 : 1));
+    const stats = files.map(([name, file]) => {
+      try { const st = fs.statSync(file); return st.isFile() ? `${name}:${st.mtimeMs}:${st.size}` : ''; } catch { return ''; }
+    });
+    const sig = stats.join('|');
+    if (sig !== this.build.sig) {
+      const h = crypto.createHash('sha1');
+      files.forEach(([name, file], i) => {
+        if (!stats[i]) return;
+        try { const data = fs.readFileSync(file); h.update(name + '\0'); h.update(data); } catch { /* 刚被删 */ }
+      });
+      this.build = { sig, id: h.digest('base64url').slice(0, 12) };
+    }
+    return this.build.id;
+  }
+
+  private hello(build: string): string { return `data: ${JSON.stringify({ type: 'hello', build })}\n\n`; }
 
   listen(port: number): Promise<number> {
     return new Promise((resolve, reject) => {
@@ -174,7 +211,14 @@ export class WebServer {
     this.recompute();
   }
 
-  private serveStatic(res: http.ServerResponse, p: string): void {
+  // 两种地址：
+  // /v/<版本>/app.js 这样带版本的，页面里的脚本和样式都走它。版本对得上时内容永远不变，可以一直缓存、连问都不用问；
+  // 不带版本的（页面本身、图标等）每次都来问，内容指纹没变就只回 304。
+  // 之所以要带版本：经过 Cloudflare 时，脚本和样式上「每次都来问」会被它改写成缓存 4 小时，更新后浏览器拿不到新文件
+  private serveStatic(req: http.IncomingMessage, res: http.ServerResponse, p: string): void {
+    const build = this.buildId();
+    const vm = /^\/v\/([\w-]+)(\/.+)$/.exec(p);
+    if (vm) p = vm[2];
     let file = this.o.vendor[p];
     if (!file) {
       let rel: string;
@@ -186,9 +230,22 @@ export class WebServer {
     }
     let data: Buffer;
     try { data = fs.readFileSync(file); } catch { return this.json(res, 404, { error: 'not found' }); }
-    res.writeHead(200, {
-      ...SECURITY_HEADERS, 'content-type': MIME[path.extname(file)] ?? 'application/octet-stream', 'cache-control': 'no-cache',
-    });
+    const type = MIME[path.extname(file)] ?? 'application/octet-stream';
+    if (vm) {
+      // 版本对不上的是旧页面晚一步来取：照样给，但给的是现在的内容，不许缓存
+      const cache = vm[1] === build ? 'public, max-age=31536000, immutable' : 'no-store';
+      res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': type, 'cache-control': cache });
+      res.end(data);
+      return;
+    }
+    // 页面里引用的脚本和样式改成带版本的地址
+    if (path.extname(file) === '.html') {
+      data = Buffer.from(data.toString('utf8').replace(/\b(href|src)="\/([^"]+\.(?:js|css))"/g, `$1="/v/${build}/$2"`));
+    }
+    const etag = `"${crypto.createHash('sha1').update(data).digest('base64url')}"`;
+    const headers = { ...SECURITY_HEADERS, etag, 'cache-control': 'no-cache' };
+    if (etagMatches(req.headers['if-none-match'], etag)) { res.writeHead(304, headers); res.end(); return; }
+    res.writeHead(200, { ...headers, 'content-type': type });
     res.end(data);
   }
 
@@ -207,6 +264,7 @@ export class WebServer {
       'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no',
     });
     res.write(': ok\n\n');
+    res.write(this.hello(this.buildId())); // 页面拿它和自己的版本比，不一样就刷新
     this.streams.set(res, cookie);
     req.on('close', () => this.dropStream(res));
     this.recompute();
@@ -222,7 +280,7 @@ export class WebServer {
 
     if (!p.startsWith('/api/')) {
       if (method !== 'GET' && method !== 'HEAD') return this.json(res, 405, { error: 'method not allowed' });
-      return this.serveStatic(res, p);
+      return this.serveStatic(req, res, p);
     }
     if (method !== 'GET' && method !== 'POST') return this.json(res, 405, { error: 'method not allowed' });
 
@@ -284,7 +342,8 @@ export class WebServer {
           if (!Number.isFinite(n) || n < 0) throw new BadRequestError(`${k} 不合法`);
           return n;
         };
-        return this.json(res, 200, b.history(id, { before: num('before'), after: num('after') }));
+        const notices = url.searchParams.get('notices') === '1' ? { notices: true } : {};
+        return this.json(res, 200, b.history(id, { before: num('before'), after: num('after'), ...notices }));
       }
       return this.json(res, 404, { error: 'not found' });
     }

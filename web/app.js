@@ -1,7 +1,11 @@
 // 手机网页客户端：原生 ES 模块，不打包。
 // 聊天内容都从接口拉（转录是唯一来源），事件流只是「有变化」的通知。
-import { marked } from '/vendor/marked.js';
-import DOMPurify from '/vendor/purify.js';
+import { marked } from './vendor/marked.js';
+import DOMPurify from './vendor/purify.js';
+import { needStamp, stampText } from './stamp.js';
+
+// 这份代码的版本：取自自己的地址 /v/<版本>/app.js（页面里的引用由服务端改成了带版本的）
+const BUILD = /^\/v\/([^/]+)\//.exec(new URL(import.meta.url).pathname)?.[1] ?? '';
 
 const $app = document.getElementById('app');
 const $sheet = document.getElementById('sheet-root');
@@ -151,15 +155,33 @@ const twoLines = (title, sub) => h('span', { class: 'row-main' }, h('span', { cl
 const shortDir = dir => dir.replace(/^\/(?:Users|home)\/[^/]+/, '~');
 
 function openSheet(title, body, closeLabel = '完成') {
-  closeSheet();
+  closeSheet(true); // 接着就要开新的，旧的不等退场
   $sheet.append(h('div', { class: 'overlay', onclick: e => { if (e.target === e.currentTarget) closeSheet(); } },
     h('div', { class: 'sheet', role: 'dialog', 'aria-label': title },
       h('span', { class: 'grab', 'aria-hidden': 'true' }),
       h('div', { class: 'sheet-head' }, h('h2', {}, title),
-        h('button', { class: 'btn text', type: 'button', onclick: closeSheet }, closeLabel)),
+        h('button', { class: 'btn text', type: 'button', onclick: () => closeSheet() }, closeLabel)),
       body)));
 }
-function closeSheet() { $sheet.replaceChildren(); }
+function closeSheet(now = false) {
+  for (const el of [...$sheet.children]) { if (now) el.remove(); else leave(el); }
+}
+
+// 关掉的东西先播完退场动画再移走（样式见 .closing）。动画没播的话有定时兜底，不会留在页面上挡着
+function leave(el) {
+  if (el.classList.contains('closing')) return;
+  el.classList.add('closing');
+  el.addEventListener('animationend', e => { if (e.target === el) el.remove(); });
+  setTimeout(() => el.remove(), 400);
+}
+
+// 进场动画：路由切换时记下这次怎么进，由真正画出页面的那一步取走，只播一次（定时刷新重画不播）
+let entering = '';
+let lastView = ''; // 上一个页面：'list' / 'chat'，用来决定从哪边进
+function takeEnter() { const v = entering; entering = ''; return v; }
+
+// iOS 上要有触摸监听，按下时的 :active 样式才会生效
+document.addEventListener('touchstart', () => {}, { passive: true });
 
 // 服务端给的项目，加上手动添加、还没有会话的目录
 function allProjects() {
@@ -173,6 +195,8 @@ function allProjects() {
 function showLogin(token, message) {
   stopStream();
   state.chat = null; state.groups = null;
+  chats.clear(); // 登出后不留聊天内容
+  lastView = '';
   closeSheet();
   history.replaceState(null, '', '#/login'); // 令牌不留在地址栏和历史记录里
   document.title = 'Bridge';
@@ -227,8 +251,28 @@ function route() {
   }
   closeSheet();
   startStream();
+  maybeUpdate(); // 切换页面是个没在操作的空档
   const m = /^#\/s\/([^/?]+)/.exec(hash);
   return m ? openChat(decodeURIComponent(m[1])) : openList();
+}
+
+// ---- 换上新版本 ----
+
+// 服务端的页面文件换了：趁没在操作的时候自己刷新，地址不变，还停在原来的页面上。
+// 每次连上事件流（包括从后台回到前台）服务端都会报一次版本，开着的时候文件变了也会报。
+// 开着弹层、输入框里有字、有消息还没发出去或发送失败时先不动，等切换页面或下次报版本时再看
+let latestBuild = '';
+function maybeUpdate() {
+  if (!BUILD || !latestBuild || latestBuild === BUILD || onLoginPage()) return;
+  const busy = !!$sheet.querySelector('.overlay:not(.closing)') || !!$('msg-input')?.value.trim() || !!$('search')?.value
+    || [...outbox.values()].some(b => b.msgs.some(m => m.state !== 'sent'));
+  if (busy) return;
+  // 为同一个版本只刷一次：刷完还是旧的说明新文件被缓存挡在了外面，再刷也没用，别来回闪
+  try {
+    if (sessionStorage.getItem('bridge.updated') === latestBuild) return;
+    sessionStorage.setItem('bridge.updated', latestBuild);
+  } catch { return; }
+  location.reload();
 }
 
 // ---- 事件流 ----
@@ -274,6 +318,7 @@ function stopStream() {
 }
 
 function onEvent(ev) {
+  if (ev.type === 'hello') { latestBuild = ev.build; maybeUpdate(); return; }
   const c = state.chat;
   const mine = c && c.id === ev.sessionId;
   if (ev.type === 'notice') { if (mine) addNote(ev.text); return; }
@@ -338,6 +383,8 @@ function setProject(dir) {
 function openList() {
   state.chat = null;
   document.title = 'Bridge';
+  entering = lastView === 'chat' ? ' enter back' : ' enter'; // 从聊天页回来：从左边滑回
+  lastView = 'list';
   if (state.groups) renderList();
   else $app.replaceChildren(h('main', { class: 'page' }, h('p', { class: 'empty' }, '加载中…')));
   refreshList().catch(e => { if (e.status !== 401) toast('加载失败：' + e.message); });
@@ -346,7 +393,7 @@ function openList() {
 // 页面骨架只建一次，之后只重画会变的部分：搜索框不会因为列表刷新而丢掉焦点
 function renderList() {
   if (!$('groups')) {
-    $app.replaceChildren(h('main', { class: 'page' },
+    $app.replaceChildren(h('main', { class: 'page' + takeEnter() },
       h('header', { class: 'top' },
         h('button', { class: 'switcher', type: 'button', title: '切换项目', onclick: openProjects },
           h('span', { class: 'switcher-title' }, h('span', { id: 'switcher-name', class: 'ellipsis' }), icon('down', 's18')),
@@ -506,10 +553,33 @@ function markQueued(c) {
 
 // ---- 聊天页 ----
 
+// 打开过的会话留在内存里：再切回来先把已有的内容画出来，只拉之后新增的，不用从头加载。
+// 只留最近用过的几个；刷新页面就没了
+const chats = new Map(); // 会话 id -> 聊天状态，越靠后越近用
+const CHATS_KEPT = 8;
+function keepChat(c) {
+  chats.delete(c.id);
+  chats.set(c.id, c);
+  for (const id of chats.keys()) { if (chats.size <= CHATS_KEPT) break; chats.delete(id); }
+}
+
 async function openChat(id) {
+  entering = lastView === 'list' ? ' enter forward' : ' enter'; // 从列表进来：从右边滑入；会话之间切换只淡入内容
+  lastView = 'chat';
+  const kept = chats.get(id);
+  if (kept) {
+    state.chat = kept;
+    keepChat(kept);
+    kept.askNotices = true; // 系统提示不在留着的内容里，跟着这次增量一起要
+    renderChat();
+    pullNew();
+    if (!state.groups) refreshList().catch(() => {});
+    return;
+  }
   const c = {
     id, items: [], startCursor: 0, endCursor: 0, queued: [], otherQueued: [], notices: [], session: null,
-    pulling: false, again: false, loadingOlder: false,
+    pulling: false, again: false, loadingOlder: false, askNotices: false,
+    stick: true, top: 0, // 是否停在底部、滚到了哪里：切走再回来按这个还原
   };
   state.chat = c;
   $app.replaceChildren(h('main', { class: 'chat' }, h('p', { class: 'empty' }, '加载中…')));
@@ -543,8 +613,9 @@ async function openChat(id) {
     location.hash = '#/';
     return;
   }
+  keepChat(c);
   renderChat();
-  c.notices.forEach(addNote);
+  c.notices.splice(0).forEach(addNote);
   if (c.again) { c.again = false; pullNew(); }
   if (!state.groups) refreshList().catch(() => {});
 }
@@ -553,8 +624,7 @@ const userNode = text => h('div', { class: 'msg user' }, h('div', { class: 'bubb
 
 // 点图片看大图：在页面里盖一层显示，不开新标签（主屏幕应用和飞书内置浏览器里新标签会丢登录态）
 function viewImage(src, name) {
-  const close = () => layer.remove();
-  const layer = h('div', { class: 'viewer', role: 'dialog', 'aria-label': name, onclick: close }, h('img', { src, alt: name }));
+  const layer = h('div', { class: 'viewer', role: 'dialog', 'aria-label': name, onclick: () => leave(layer) }, h('img', { src, alt: name }));
   document.body.append(layer);
 }
 
@@ -578,13 +648,26 @@ function itemNode(it) {
     h('ul', {}, it.steps.map(s => h('li', {}, s))));
 }
 
+// 一批条目的节点，该标时间的前面带一行时间。prevAt：这批之前最近一条有时间的条目的时间
+function itemNodes(items, prevAt = null) {
+  const out = [];
+  for (const it of items) {
+    if (needStamp(prevAt, it.at)) out.push(stampNode(it.at));
+    if (it.at != null) prevAt = it.at;
+    out.push(itemNode(it));
+  }
+  return out;
+}
+const stampNode = at => h('p', { class: 'stamp' }, stampText(at));
+const lastAt = items => items.findLast(it => it.at != null)?.at ?? null;
+
 function renderChat() {
   const c = state.chat;
   const ta = h('textarea', { id: 'msg-input', rows: '1', placeholder: '发消息…', 'aria-label': '消息', oninput: () => {
     ta.style.height = 'auto';
     ta.style.height = Math.min(ta.scrollHeight, 140) + 'px';
   } });
-  $app.replaceChildren(h('main', { class: 'chat' },
+  $app.replaceChildren(h('main', { class: 'chat' + takeEnter() },
     h('div', { class: 'chat-bar' },
       h('header', { class: 'chat-top' },
         h('a', { class: 'icon-btn plain', href: '#/', 'aria-label': '返回会话列表' }, icon('back', 's22 bold')),
@@ -593,7 +676,7 @@ function renderChat() {
       h('nav', { id: 'strip', class: 'strip', 'aria-label': '快速切换会话' })),
     h('p', { id: 'desk-note', class: 'banner', hidden: true }, '这个会话正在电脑上运行：现在发的消息会排队，电脑上跑完后自动发送'),
     h('div', { id: 'msgs', class: 'msgs', onscroll: onMsgsScroll }, h('div', { id: 'older' }), h('div', { id: 'items' }), h('div', { id: 'tail' })),
-    h('button', { id: 'fresh', class: 'fresh', type: 'button', hidden: true, onclick: scrollBottom }, '有新消息 ↓'),
+    h('button', { id: 'fresh', class: 'fresh', type: 'button', hidden: true, onclick: () => scrollBottom(true) }, '有新消息 ↓'),
     h('form', { class: 'composer', onsubmit: e => {
       e.preventDefault();
       const text = ta.value.trim();
@@ -601,12 +684,12 @@ function renderChat() {
       ta.value = ''; ta.style.height = 'auto';
       sendText(text);
     } }, ta, h('button', { class: 'send', type: 'submit', 'aria-label': '发送' }, icon('send', 'bold')))));
-  $('items').append(...c.items.map(itemNode));
+  $('items').append(...itemNodes(c.items));
   renderHead(); renderStrip(); renderOlder(); renderTail();
-  scrollBottom();
-  // 弹出键盘、输入框长高都会压矮消息区：本来停在底部的话继续停在底部，不让最新的消息被挡住
+  // 上次往上翻着离开的，回来还在那儿；否则到底部
   const box = $('msgs');
-  c.stick = true;
+  if (c.stick) scrollBottom(); else box.scrollTop = c.top;
+  // 弹出键盘、输入框长高都会压矮消息区：本来停在底部的话继续停在底部，不让最新的消息被挡住
   new ResizeObserver(() => { if (c.stick && box.isConnected) box.scrollTop = box.scrollHeight; }).observe(box);
 }
 
@@ -651,9 +734,13 @@ async function loadOlder() {
     if (state.chat !== c) return;
     const box = $('msgs');
     const prevHeight = box.scrollHeight;
+    // 原来最上面那行时间是因为它排在开头才标的：接上更早的内容后离得近，就不用标了
+    const head = c.items.find(it => it.at != null);
+    const older = lastAt(r.items);
+    if (head && older != null && !needStamp(older, head.at)) $('items').querySelector('.stamp')?.remove();
     c.items.unshift(...r.items);
     c.startCursor = r.startCursor;
-    $('items').prepend(...r.items.map(itemNode));
+    $('items').prepend(...itemNodes(r.items));
     renderOlder();
     box.scrollTop += box.scrollHeight - prevHeight; // 保持正在看的位置不跳
   } catch (e) {
@@ -667,19 +754,22 @@ async function loadOlder() {
 function onMsgsScroll() {
   if (!$('msgs')) return; // 刚切走，旧页面迟到的滚动事件
   state.chat.stick = nearBottom();
+  state.chat.top = $('msgs').scrollTop;
   if (state.chat.stick) $('fresh').hidden = true;
   if ($('msgs').scrollTop < 80) loadOlder();
 }
 
-function pendingCard(p) {
+function pendingCard(p, pop) {
   const choice = p.kind === 'choice';
-  return h('div', { class: 'ask' },
+  return h('div', { class: pop ? 'ask pop' : 'ask' },
     h('div', { class: 'ask-head' }, chip(choice ? '等你选择' : '等你确认', 'amber'),
       h('span', { class: 'ellipsis' }, choice ? '需要你选择' : `请求执行 ${p.toolName}`)),
     h('pre', { class: 'cmd' }, p.preview),
     pendingActions(p),
     h('p', { class: 'hint' }, p.kind === 'choice' ? '也可以直接在下面输入你的回答' : '在下面输入文字 = 拒绝并补充说明'));
 }
+
+const POP_MS = 240; // 和样式里 .pop 的时长一致
 
 // 消息列表的尾巴：排队、发送中、发送失败的消息，待处理的请求，运行状态
 function renderTail() {
@@ -691,33 +781,45 @@ function renderTail() {
   const placed = msgs.filter(m => m.state === 'sent' && !m.queued);
   for (const m of msgs) {
     if (!placed.includes(m)) m.node?.remove();
-    else if (!m.node?.isConnected) { m.node = userNode(m.text); $('items').append(m.node); }
+    else if (!m.node?.isConnected) {
+      m.node = userNode(m.text);
+      // 服务端回得快的话，「发送中」的气泡刚浮到一半就换成了这个：接着播完，不从头来也不突然停住
+      const played = performance.now() - (m.popAt ?? -Infinity);
+      if (played < POP_MS) { m.node.classList.add('pop'); m.node.style.animationDelay = `-${Math.round(played)}ms`; }
+      $('items').append(m.node);
+    }
   }
+  // 第三项是自己发的那条消息：第一次画出来时浮上来，之后尾巴重画不再重播
   const waiting = [
     ...c.otherQueued.map(t => [t, '排队中']),
-    ...msgs.filter(m => m.state === 'sent' && m.queued).map(m => [m.text, '排队中']),
-    ...msgs.filter(m => m.state === 'sending').map(m => [m.text, '发送中']),
+    ...msgs.filter(m => m.state === 'sent' && m.queued).map(m => [m.text, '排队中', m]),
+    ...msgs.filter(m => m.state === 'sending').map(m => [m.text, '发送中', m]),
   ];
+  const once = (m, cls) => { if (!m || m.popAt != null) return cls; m.popAt = performance.now(); return cls + ' pop'; };
+  const askPop = s.pending && c.askShown !== s.pending.requestId; // 请求卡片也只在刚出现时浮上来
   const failed = msgs.filter(m => m.state === 'failed');
   $('msg-input').placeholder = s.pending ? '发消息，或直接回答上面的请求' : '发消息…';
-  redraw($('tail'), [waiting, failed.map(m => m.id), s.pending, s.status, s.driver], () => [
-    ...waiting.map(([t, tag]) => h('div', { class: 'msg user waiting' }, h('div', { class: 'bubble' }, t), h('span', { class: 'msg-tag' }, tag))),
+  redraw($('tail'), [waiting.map(w => w.slice(0, 2)), failed.map(m => m.id), s.pending, s.status, s.driver], () => [
+    ...waiting.map(([t, tag, m]) => h('div', { class: once(m, 'msg user waiting') }, h('div', { class: 'bubble' }, t), h('span', { class: 'msg-tag' }, tag))),
     ...failed.map(m => h('button', { class: 'msg user failed', type: 'button', onclick: () => deliver(c.id, m) },
       h('div', { class: 'bubble' }, m.text), h('span', { class: 'msg-tag' }, '发送失败，点一下重试'))),
-    s.pending && pendingCard(s.pending),
+    s.pending && pendingCard(s.pending, askPop),
     s.status === 'running' && h('div', { class: 'working' },
       h('span', { class: 'spinner' }), s.driver === 'desktop' ? '电脑上正在运行…' : '正在运行…'),
   ]);
+  c.askShown = s.pending?.requestId ?? null;
 }
 
 function nearBottom() {
   const b = $('msgs');
   return !b || b.scrollHeight - b.scrollTop - b.clientHeight < 120;
 }
-function scrollBottom() {
+// smooth：用户自己点「有新消息」时滑下去，看得出是往下走了；其余时候直接到底，不让画面跟着晃
+function scrollBottom(smooth = false) {
   const b = $('msgs');
   if (!b) return;
-  b.scrollTop = b.scrollHeight;
+  if (smooth && !matchMedia('(prefers-reduced-motion: reduce)').matches) b.scrollTo({ top: b.scrollHeight, behavior: 'smooth' });
+  else b.scrollTop = b.scrollHeight;
   $('fresh').hidden = true;
 }
 
@@ -743,12 +845,19 @@ function appendItems(items) {
       node.open = lastNode.open;
       lastNode.replaceWith(node);
     } else {
+      const nodes = itemNodes([it], lastAt(c.items));
       c.items.push(it);
       // 占位气泡后面只有系统提示时原地替换，气泡不跳；否则按转录的顺序接到最后
       let after = it.spot?.nextElementSibling;
       while (after?.classList.contains('note')) after = after.nextElementSibling;
-      if (it.spot && !after) it.spot.replaceWith(itemNode(it));
-      else { it.spot?.remove(); box.append(itemNode(it)); }
+      if (it.spot && !after) it.spot.replaceWith(...nodes);
+      else {
+        // 新到的内容浮上来。自己发的那条已经以占位气泡的样子出现过，换成正式的不再动
+        if (!it.spot) for (const n of nodes) n.classList.add('pop');
+        it.spot?.remove();
+        box.append(...nodes);
+      }
+      delete it.spot; // 用完就放手，不让留在内存里的条目拽着旧节点
     }
   }
 }
@@ -760,8 +869,14 @@ async function pullNew() {
   if (!c.session || c.pulling) { c.again = true; return; }
   c.pulling = true;
   try {
-    const r = await api(`/api/sessions/${enc(c.id)}/history?after=${c.endCursor}`);
+    const ask = c.askNotices;
+    const r = await api(`/api/sessions/${enc(c.id)}/history?after=${c.endCursor}${ask ? '&notices=1' : ''}`);
     if (state.chat !== c) return;
+    if (r.endCursor < c.endCursor) { // 转录比留着的内容还短：文件被改写过，留着的不能用了，从头加载
+      chats.delete(c.id);
+      openChat(c.id);
+      return;
+    }
     const stick = nearBottom();
     c.endCursor = r.endCursor; c.queued = r.queued; c.session = r.session;
     const box = outboxOf(c.id);
@@ -769,10 +884,12 @@ async function pullNew() {
     settleLanded(box, r.items);
     box.cursor = r.endCursor;
     appendItems(r.items);
+    if (ask) { c.askNotices = false; (r.notices ?? []).forEach(addNote); }
     renderHead(); renderTail();
     if (stick) scrollBottom();
     else if (r.items.length) $('fresh').hidden = false; // 往上翻着的时候不强制滚动
   } catch (e) {
+    if (e.status === 404) chats.delete(c.id);
     if (e.status === 404 && state.chat === c) { toast('这个会话不存在了'); location.hash = '#/'; }
   } finally {
     c.pulling = false;

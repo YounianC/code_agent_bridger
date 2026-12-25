@@ -1329,7 +1329,7 @@ test('web history lists the local images a reply mentions, and only those can be
   expect(daemon.webBackend().image('s1', shown)).toBe(shown);
 });
 
-test('web history carries the restart notice on the first page only', async () => {
+test('web history carries the restart notice when a session is opened, not on every page', async () => {
   const tp = transcript('s1', [userLine('a'), asstLine('b')]);
   await startSession('s1', tp, '/p/app');
   expect(daemon.webHistory('s1', {}).notices).toEqual([]);
@@ -1338,6 +1338,9 @@ test('web history carries the restart notice on the first page only', async () =
   const h = daemon.webHistory('s1', {});
   expect(h.notices).toEqual(['⚠️ daemon 重启，上一轮已中断，可重发消息']);
   expect(daemon.webHistory('s1', { after: h.endCursor }).notices).toEqual([]);
+  // 页面留着这个会话的内容、重新打开时只拉增量，这时也要带上提示
+  expect(daemon.webHistory('s1', { after: h.endCursor, notices: true }).notices).toEqual(h.notices);
+  expect(daemon.webHistory('s1', { before: h.endCursor, notices: true }).notices).toEqual([]);
 });
 
 test('a new device login is announced in Feishu; webBackend exposes the web operations', async () => {
