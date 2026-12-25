@@ -33,7 +33,7 @@ export interface DesktopOps {
   desktopTitle(sessionId: string): string | null;
   /** 全部桌面会话：cliSessionId → 标题（批量查标题用，避免逐个扫目录） */
   desktopIndex(): Map<string, string>;
-  /** 桌面侧边栏置顶会话的 cliSessionId，按侧边栏顺序 */
+  /** 桌面侧边栏置顶（加了星标）会话的 cliSessionId，按侧边栏顺序 */
   pinnedSessionIds(): string[];
   /** 转录里最近一条真实用户输入的 entrypoint */
   lastUserEntrypoint(transcriptPath: string): string | null;
@@ -79,8 +79,8 @@ export function realDesktopOps(opts: { sessionsDir?: string; desktopSessionsDir?
   const desktopDir = opts.desktopSessionsDir ?? path.join(appDir, 'claude-code-sessions');
   const desktopConfig = opts.desktopConfig ?? path.join(appDir, 'claude_desktop_config.json');
 
-  // 桌面会话记录：<账号>/<组织>/local_<id>.json，含 cliSessionId / title / isArchived
-  type DeskRec = { localId: string; cliSessionId: string; title: string };
+  // 桌面会话记录：<账号>/<组织>/local_<id>.json，含 cliSessionId / title / isArchived / isStarred
+  type DeskRec = { localId: string; cliSessionId: string; title: string; starred: boolean };
   const readDesk = (): DeskRec[] => {
     const out: DeskRec[] = [];
     const ls = (p: string) => { try { return fs.readdirSync(p); } catch { return []; } };
@@ -90,7 +90,10 @@ export function realDesktopOps(opts: { sessionsDir?: string; desktopSessionsDir?
         try {
           const j = JSON.parse(fs.readFileSync(path.join(desktopDir, a, o, f), 'utf8'));
           if (j?.cliSessionId && !j.isArchived) {
-            out.push({ localId: f.slice(0, -5), cliSessionId: String(j.cliSessionId), title: String(j.title || '桌面会话') });
+            out.push({
+              localId: f.slice(0, -5), cliSessionId: String(j.cliSessionId), title: String(j.title || '桌面会话'),
+              starred: j.isStarred === true,
+            });
           }
         } catch { /* 跳过 */ }
       }
@@ -139,16 +142,18 @@ export function realDesktopOps(opts: { sessionsDir?: string; desktopSessionsDir?
     desktopIndex() {
       return new Map(readDesk().map(r => [r.cliSessionId, r.title]));
     },
+    // 是否置顶看会话记录上的星标。配置里的 pinnedOrder 只是侧边栏的先后顺序：
+    // 取消置顶后条目还留在里面，照它列出来会比桌面上多
     pinnedSessionIds() {
-      let order: string[] = [];
+      let order: unknown[] = [];
       try {
         const cfg = JSON.parse(fs.readFileSync(desktopConfig, 'utf8'));
-        order = cfg?.preferences?.epitaxyPrefs?.['dframe-local-slice']?.pinnedOrder ?? [];
-      } catch { return []; }
-      const byLocal = new Map(readDesk().map(r => [r.localId, r.cliSessionId]));
-      return order
-        .map(e => byLocal.get(String(e).split(':').pop()!)) // "code:local_xxx" -> local_xxx
-        .filter((x): x is string => !!x);
+        const o = cfg?.preferences?.epitaxyPrefs?.['dframe-local-slice']?.pinnedOrder;
+        if (Array.isArray(o)) order = o;
+      } catch { /* 读不到顺序：星标的照样算，排在一起 */ }
+      const rank = new Map(order.map((e, i) => [String(e).split(':').pop()!, i])); // "code:local_xxx" -> local_xxx
+      const at = (r: DeskRec) => rank.get(r.localId) ?? Infinity; // 不在顺序里的排最后
+      return readDesk().filter(r => r.starred).sort((a, b) => at(a) - at(b)).map(r => r.cliSessionId);
     },
     lastUserEntrypoint(transcriptPath) {
       return lastUserEntrypoint(transcriptPath);

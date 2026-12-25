@@ -96,13 +96,33 @@ test('realDesktopOps.pinnedSessionIds follows sidebar pinnedOrder, skipping arch
   fs.mkdirSync(path.join(dir, 'acc', 'org'), { recursive: true });
   const rec = (id: string, cli: string, extra = {}) =>
     fs.writeFileSync(path.join(dir, 'acc', 'org', `local_${id}.json`), JSON.stringify({ cliSessionId: cli, title: `T${id}`, ...extra }));
-  rec('a', 'cli-a'); rec('b', 'cli-b'); rec('c', 'cli-c', { isArchived: true });
+  rec('a', 'cli-a', { isStarred: true }); rec('b', 'cli-b', { isStarred: true }); rec('c', 'cli-c', { isStarred: true, isArchived: true });
   const cfg = path.join(tmp(), 'cfg.json');
   fs.writeFileSync(cfg, JSON.stringify({ preferences: { epitaxyPrefs: { 'dframe-local-slice': { pinnedOrder: ['code:local_b', 'code:local_c', 'code:local_a'] } } } }));
   const ops = realDesktopOps({ sessionsDir: tmp(), desktopSessionsDir: dir, desktopConfig: cfg });
   expect(ops.pinnedSessionIds()).toEqual(['cli-b', 'cli-a']);
   expect(ops.desktopIndex().get('cli-a')).toBe('Ta');
   expect(ops.desktopIndex().has('cli-c')).toBe(false);
+});
+
+// 桌面端取消置顶只是关掉会话记录上的星标，排序列表里的条目不会清掉
+test('realDesktopOps.pinnedSessionIds only counts starred sessions; pinnedOrder just sorts them', () => {
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'acc', 'org'), { recursive: true });
+  const rec = (id: string, extra = {}) =>
+    fs.writeFileSync(path.join(dir, 'acc', 'org', `local_${id}.json`), JSON.stringify({ cliSessionId: `cli-${id}`, title: `T${id}`, ...extra }));
+  rec('a', { isStarred: true });
+  rec('b', { isStarred: false }); // 取消置顶了，但还留在排序列表里
+  rec('c');                       // 从来没置顶过的旧记录，没有这个字段
+  rec('d', { isStarred: true });
+  rec('e', { isStarred: true });  // 置顶了，但排序列表里没有它
+  const cfg = path.join(tmp(), 'cfg.json');
+  fs.writeFileSync(cfg, JSON.stringify({ preferences: { epitaxyPrefs: { 'dframe-local-slice': { pinnedOrder: ['code:local_d', 'code:local_b', 'code:local_c', 'code:local_a'] } } } }));
+  const ops = realDesktopOps({ sessionsDir: tmp(), desktopSessionsDir: dir, desktopConfig: cfg });
+  expect(ops.pinnedSessionIds()).toEqual(['cli-d', 'cli-a', 'cli-e']);
+  // 配置文件读不到：星标的照样算置顶，只是没有顺序可依
+  const noCfg = realDesktopOps({ sessionsDir: tmp(), desktopSessionsDir: dir, desktopConfig: path.join(tmp(), 'missing.json') });
+  expect(noCfg.pinnedSessionIds().sort()).toEqual(['cli-a', 'cli-d', 'cli-e']);
 });
 
 test('lastUserEntrypoint skips tool results and meta entries', () => {
