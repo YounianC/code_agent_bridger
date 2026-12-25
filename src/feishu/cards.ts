@@ -126,7 +126,7 @@ export function webLinkCard(url: string): object {
     elements: [
       md('点按钮登录这台设备。链接 5 分钟内有效，只能使用一次；登录后 30 天内免登录。'),
       { tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: '登录此设备' }, type: 'primary', url }] },
-      md(`<font color='grey'>想加到主屏幕或在系统浏览器里用：复制下面的链接到浏览器打开。\n${url}</font>`),
+      md("<font color='grey'>想加到主屏幕或在系统浏览器里用：下一条消息就是这个链接，长按复制后到浏览器里打开。</font>"),
     ],
   };
 }

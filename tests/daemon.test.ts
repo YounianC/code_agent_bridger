@@ -1304,6 +1304,10 @@ test('「网页」 replies with a one-time login card; without publicUrl it expl
   daemon = makeDaemon({ cfg: { publicUrl: 'https://b.example.com' }, loginLink: () => 'https://b.example.com/#/login?t=abc' });
   await msg('/web');
   expect(str(lastOf('card')!.content)).toContain('https://b.example.com/#/login?t=abc');
+  // 卡片之后单独发一条只有网址的消息，长按就能整条复制到系统浏览器
+  const tail = feishu.sent.slice(-2);
+  expect(tail.map(s => s.kind)).toEqual(['card', 'text']);
+  expect(tail[1].content).toBe('https://b.example.com/#/login?t=abc');
   expect(runs.length).toBe(0); // 不会被当成发给会话的消息
 });
 

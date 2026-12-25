@@ -453,7 +453,7 @@ export class BridgeDaemon {
       '以后只有你能使用这个机器人。发「菜单」开始使用。')));
   }
 
-  // 「网页」：发一张带一次性登录链接的卡片
+  // 「网页」：发一张带一次性登录链接的卡片，再单独发一条只有网址的消息（长按整条复制，不用从卡片文字里挑）
   private sendWebLink(): void {
     const pub = parsePublicUrl(this.cfg.publicUrl);
     const link = pub && 'base' in pub ? this.loginLink?.() ?? null : null;
@@ -464,7 +464,8 @@ export class BridgeDaemon {
         + '步骤见 README「手机网页」。');
       return;
     }
-    this.send('web link', this.feishu.sendCard(this.cfg.ownerOpenId, webLinkCard(link)));
+    const to = this.cfg.ownerOpenId;
+    this.send('web link', this.feishu.sendCard(to, webLinkCard(link)).then(() => this.feishu.sendText(to, link)));
   }
 
   // 消息里的图片下载到本地，路径附在文字后面交给 Claude（它会用 Read 看图）。下载失败返回 null 并告知用户
