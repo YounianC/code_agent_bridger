@@ -89,6 +89,15 @@ function run(id: string, text: string, prompt?: string) {
     finish(id);
   }, 1500);
   if (prompt == null) { answer(); return; }
+  // 演示：以「崩溃」开头的消息，这一轮还没写转录就挂了
+  if (prompt.startsWith('崩溃')) {
+    setTimeout(() => {
+      if (s.run !== n) return;
+      emit({ type: 'notice', sessionId: id, text: '❌ claude 启动失败（演示）' });
+      finish(id);
+    }, 300);
+    return;
+  }
   setTimeout(() => {
     if (s.run !== n) return;
     if (!isSyntheticText(prompt)) s.items.push(u(prompt));

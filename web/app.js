@@ -406,10 +406,15 @@ async function answer(requestId, body) {
 // ---- 发出去的消息 ----
 
 // 从发出到出现在转录之前，消息都记在这里。按会话存，离开聊天再回来还在（刷新页面就没了）。
+// 收下了却一直没进转录的（那一轮没写就挂了，或内容被解析器过滤）也留着，直到后发的消息落地，见 settleLanded
 // 每条：state 是 sending（请求还没返回）/ sent（服务端收下了）/ failed；queued 是服务端说它还在排队
-// cursor：转录已经核对到哪里
+// sentAt / okAt：第一次发出、服务端收下的先后次序。cursor：转录已经核对到哪里
 const outbox = new Map();
 let nextMsgId = 1;
+let tick = 1;
+function newMsg(text, state) {
+  return { id: nextMsgId++, text, state, queued: false, node: null, sentAt: tick++, okAt: state === 'sent' ? tick++ : 0 };
+}
 function outboxOf(id) {
   if (!outbox.has(id)) outbox.set(id, { cursor: 0, msgs: [] });
   return outbox.get(id);
@@ -419,20 +424,25 @@ function forget(box, m) {
   m.node?.remove();
 }
 
-// 转录里新出现的用户消息和发出的对上号，对上的就不用再记了。
-// 排队的几条会被服务端用空行合并成一条，所以按段落比对；一段只认领一条，连发两条一样的不会一起消失
+// 转录里新出现的用户消息和发出的对上号，对上的就不用再记了。先调 markQueued：还在排队的不会已经落地。
+// 排队的几条会被服务端用空行合并成一条，所以按段落比对；一段只认领一条，连发两条一样的不会一起消失。
+// 文字一样时认领最近收下的：更早的那条要是还没落地，多半是那一轮挂了、用户又发了一遍
 function settleLanded(box, items) {
   for (const it of items) {
     if (it.kind !== 'user') continue;
     let rest = `\n\n${it.text.trim()}\n\n`;
-    const failedLast = [...box.msgs.filter(m => m.state !== 'failed'), ...box.msgs.filter(m => m.state === 'failed')];
-    for (const m of failedLast) {
+    let newest = 0;
+    const by = state => box.msgs.filter(m => m.state === state && !m.queued);
+    for (const m of [...by('sent').reverse(), ...by('sending'), ...by('failed')]) {
       const part = `\n\n${m.text}\n\n`;
       if (!rest.includes(part)) continue;
       rest = rest.replace(part, '\n\n\0\n\n');
+      newest = Math.max(newest, m.sentAt);
       if (!it.spot && m.node?.isConnected) { it.spot = m.node; m.node = null; } // 留着占位，见 appendItems
       forget(box, m); // 标着失败的也算：其实送到了，只是响应丢了
     }
+    // 这条发出之前服务端就收下的，既不在队列里、也没有先落地，就不会再落地了
+    for (const m of by('sent')) if (m.okAt < newest) forget(box, m);
   }
 }
 
@@ -442,7 +452,7 @@ function markQueued(c) {
   const take = m => { const i = left.lastIndexOf(m.text); if (i >= 0) left.splice(i, 1); return i >= 0; };
   const { msgs } = outboxOf(c.id);
   for (const m of [...msgs].reverse()) if (m.state !== 'failed') m.queued = take(m);
-  for (const m of msgs) if (m.state === 'failed' && take(m)) Object.assign(m, { state: 'sent', queued: true });
+  for (const m of msgs) if (m.state === 'failed' && take(m)) Object.assign(m, { state: 'sent', queued: true, okAt: tick++ });
   c.otherQueued = left; // 从飞书或别的设备发来的
 }
 
@@ -450,28 +460,35 @@ function markQueued(c) {
 
 async function openChat(id) {
   const c = {
-    id, items: [], startCursor: 0, endCursor: 0, queued: [], otherQueued: [], session: null,
+    id, items: [], startCursor: 0, endCursor: 0, queued: [], otherQueued: [], notices: [], session: null,
     pulling: false, again: false, loadingOlder: false,
   };
   state.chat = c;
   $app.replaceChildren(h('main', { class: 'chat' }, h('p', { class: 'empty' }, '加载中…')));
   try {
-    const r = await api(`/api/sessions/${enc(id)}/history`);
-    if (state.chat !== c) return;
-    Object.assign(c, { items: r.items, startCursor: r.startCursor, endCursor: r.endCursor, queued: r.queued, session: r.session });
-    c.notices = r.notices ?? []; // 首屏带回来的系统提示（如 daemon 重启导致上一轮中断）
+    const url = `/api/sessions/${enc(id)}/history`;
     const box = outboxOf(id);
-    if (box.msgs.length) {
-      // 离开期间落地的消息：从上次核对到的位置查起
-      const since = await api(`/api/sessions/${enc(id)}/history?after=${box.cursor}`);
+    let r = await api(url);
+    if (state.chat !== c) return;
+    c.notices.push(...(r.notices ?? [])); // 首屏带回来的系统提示（如 daemon 重启导致上一轮中断）
+    let last = r; // 最近一次响应，会话状态和队列以它为准
+    // 有没落地的消息：从上次核对到的位置查起。两次请求之间转录又长了就重取首屏，
+    // 保证画出来的和核对过的正好到同一处（一直在长也不无限追，剩下的画完再拉）
+    for (let i = 0; box.msgs.length && i < 5; i++) {
+      if (i > 0) r = await api(url);
+      last = await api(`${url}?after=${box.cursor}`);
       if (state.chat !== c) return;
-      settleLanded(box, since.items);
-      c.again = since.endCursor !== c.endCursor; // 两次请求之间又有新内容，画完再拉一次
+      c.queued = last.queued;
+      markQueued(c);
+      settleLanded(box, last.items);
+      box.cursor = last.endCursor;
+      if (last.endCursor === r.endCursor) break;
     }
-    box.cursor = c.endCursor;
+    box.cursor = r.endCursor;
+    // 到这里才一次写好：session 还空着的时候 pullNew 不会动手
+    Object.assign(c, { items: r.items, startCursor: r.startCursor, endCursor: r.endCursor, queued: last.queued, session: last.session });
+    c.again ||= last.endCursor !== r.endCursor;
     markQueued(c);
-    // 那一轮已经结束还没落地的，不会再落地了：重新打开时以转录为准
-    if (!isBusy(c)) box.msgs = box.msgs.filter(m => m.state !== 'sent');
   } catch (e) {
     if (state.chat !== c || e.status === 401) return;
     toast(e.status === 404 ? '这个会话不存在了' : '加载失败：' + e.message);
@@ -483,8 +500,6 @@ async function openChat(id) {
   if (c.again) { c.again = false; pullNew(); }
   if (!state.groups) refreshList().catch(() => {});
 }
-
-const isBusy = c => ['running', 'pending'].includes(c.session.status) || c.queued.length > 0;
 
 const userNode = text => h('div', { class: 'msg user' }, h('div', { class: 'bubble' }, text));
 
@@ -633,7 +648,7 @@ function scrollBottom() {
 // 系统提示（排队原因、出错、daemon 重启等）：聊天里的一行灰字，不属于会话内容
 function addNote(text) {
   const box = $('items');
-  if (!box) return;
+  if (!box) { state.chat?.notices.push(text); return; } // 还在加载：画完再显示
   const stick = nearBottom();
   box.append(h('p', { class: 'note' }, text));
   if (stick) scrollBottom();
@@ -665,8 +680,8 @@ function appendItems(items) {
 // 拉取游标之后的新内容，顺带更新会话状态和排队消息
 async function pullNew() {
   const c = state.chat;
-  if (!c || !c.session) return;
-  if (c.pulling) { c.again = true; return; }
+  if (!c) return;
+  if (!c.session || c.pulling) { c.again = true; return; }
   c.pulling = true;
   try {
     const r = await api(`/api/sessions/${enc(c.id)}/history?after=${c.endCursor}`);
@@ -674,9 +689,9 @@ async function pullNew() {
     const stick = nearBottom();
     c.endCursor = r.endCursor; c.queued = r.queued; c.session = r.session;
     const box = outboxOf(c.id);
+    markQueued(c);
     settleLanded(box, r.items);
     box.cursor = r.endCursor;
-    markQueued(c);
     appendItems(r.items);
     renderHead(); renderTail();
     if (stick) scrollBottom();
@@ -692,7 +707,7 @@ async function pullNew() {
 // 发送后立刻显示自己的气泡；排队的原因由服务端的 notice 事件给出
 function sendText(text) {
   const c = state.chat;
-  const m = { id: nextMsgId++, text, state: 'sending', queued: false, node: null };
+  const m = newMsg(text, 'sending');
   outboxOf(c.id).msgs.push(m);
   return deliver(c.id, m);
 }
@@ -707,13 +722,15 @@ async function deliver(id, m) {
     const r = await api(`/api/sessions/${enc(id)}/messages`, { text: m.text });
     if (r.status === 'answered') forget(box, m); // 当作挂起请求的回答，不会进转录
     m.state = 'sent';
+    m.okAt = tick++;
     m.queued = r.status === 'queued';
   } catch (e) {
     m.state = 'failed';
     const here = state.chat?.id === id;
     if (!here && e.status !== 401 && box.msgs.includes(m)) toast(`「${title}」里有一条消息没发出去，回到会话里可以重试`);
   }
-  if (state.chat?.id !== id || !state.chat.session) return;
+  if (state.chat?.id !== id) return;
+  if (!state.chat.session) { pullNew(); return; } // 还在加载：记下来，画完再拉
   const stick = nearBottom(); // 等响应的时候用户可能已经往上翻了，不拉回来
   renderTail();
   if (stick) scrollBottom();
@@ -781,7 +798,7 @@ function openNewSession() {
     try {
       const r = await api('/api/sessions', { projectDir: dir, text });
       // 开场消息也要等一会儿才进转录，先记着，免得打开是空白
-      outboxOf(r.sessionId).msgs.push({ id: nextMsgId++, text, state: 'sent', queued: false, node: null });
+      outboxOf(r.sessionId).msgs.push(newMsg(text, 'sent'));
       location.hash = `#/s/${enc(r.sessionId)}`;
     } catch (err) {
       go.disabled = false;
