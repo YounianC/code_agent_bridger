@@ -68,6 +68,15 @@ test('realDesktopOps.findProcs maps sessions/<pid>.json and skips dead pids', ()
   expect(ops.findProcs('abc')).toEqual([{ pid: process.pid, sessionId: 'abc', status: 'idle', entrypoint: 'claude-desktop' }]);
 });
 
+test('findProcs with an empty session id matches nothing, not every live process', () => {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, `${process.pid}.json`),
+    JSON.stringify({ pid: process.pid, sessionId: 'abc', status: 'idle', entrypoint: 'claude-desktop' }));
+  const ops = realDesktopOps({ sessionsDir: dir, desktopSessionsDir: dir });
+  expect(ops.findProcs('')).toEqual([]);
+  expect(ops.allProcs().length).toBe(1);
+});
+
 test('realDesktopOps.kill refuses non-claude processes (pid reuse guard)', () => {
   const ops = realDesktopOps({ sessionsDir: tmp() });
   expect(ops.kill(process.pid)).toBe(false); // 测试进程是 node，不是 claude

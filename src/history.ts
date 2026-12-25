@@ -24,6 +24,7 @@ export function parseItems(text: string): HistoryItem[] {
     const at = Number.isNaN(t) ? null : t;
     const content = j.message.content;
     if (j.type === 'user') {
+      if (j.isCompactSummary) continue; // 压缩上下文时自动写入的总结，不是用户说的话
       // 工具结果也是 user 行，但没有文字块，这里自然被跳过
       const body = typeof content === 'string' ? content
         : Array.isArray(content) ? content.filter((b: any) => b?.type === 'text').map((b: any) => b.text).join('') : '';

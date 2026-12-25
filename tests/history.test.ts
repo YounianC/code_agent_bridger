@@ -35,6 +35,15 @@ test('parseItems keeps real turns, merges consecutive tool calls, drops syntheti
   expect(items[3]).toMatchObject({ text: '改好了。' });
 });
 
+test('compaction summaries are not shown as something the user said', () => {
+  const items = parseItems([
+    user('修复登录超时'),
+    user('This session is being continued from a previous conversation…', { isCompactSummary: true }),
+    asst([text('接着改。')]),
+  ].join('\n'));
+  expect(items.map(i => (i as any).text)).toEqual(['修复登录超时', '接着改。']);
+});
+
 test('tail page, then older pages by cursor until the start of the file', () => {
   const lines = Array.from({ length: 6 }, (_, i) => user(`消息 ${i}`));
   const p = file(lines);

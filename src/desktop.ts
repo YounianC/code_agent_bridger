@@ -116,7 +116,7 @@ export function realDesktopOps(opts: { sessionsDir?: string; desktopSessionsDir?
     for (const f of files) {
       try {
         const j = JSON.parse(fs.readFileSync(path.join(sessionsDir, f), 'utf8'));
-        if (typeof j?.sessionId !== 'string' || (only && j.sessionId !== only)) continue;
+        if (typeof j?.sessionId !== 'string' || (only !== undefined && j.sessionId !== only)) continue;
         const pid = Number(j.pid ?? f.slice(0, -5));
         if (!Number.isInteger(pid) || !isAlive(pid)) continue;
         out.push({ pid, sessionId: j.sessionId, status: j.status, entrypoint: j.entrypoint });
