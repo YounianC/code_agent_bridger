@@ -8,9 +8,17 @@ const $sheet = document.getElementById('sheet-root');
 const $toast = document.getElementById('toast');
 const $ = id => document.getElementById(id);
 
+// 手动添加的项目目录。存的内容坏了就当没有，不能让整个页面打不开
+function loadDirs() {
+  try {
+    const v = JSON.parse(localStorage.getItem('bridge.dirs') || '[]');
+    return Array.isArray(v) ? v.filter(d => typeof d === 'string') : [];
+  } catch { return []; }
+}
+
 const state = {
   project: localStorage.getItem('bridge.project') || '',             // 项目筛选（目录）；空串是全部
-  extraDirs: JSON.parse(localStorage.getItem('bridge.dirs') || '[]'), // 手动添加、还没有会话的项目目录
+  extraDirs: loadDirs(), // 手动添加、还没有会话的项目目录
   groups: null,   // 会话列表的四组
   projects: [],
   query: '', searching: false,
@@ -832,7 +840,10 @@ function confirmButton(label, cls, action) {
 async function openSettings() {
   const list = h('div', { class: 'picks' }, h('p', { class: 'muted' }, '加载中…'));
   const logout = async path => {
-    try { await api(path, {}); } catch { /* 已经失效也算注销了 */ }
+    // 401 是登录早已失效，也算注销了；其他失败时设备还登录着，不能说「已注销」
+    try { await api(path, {}); } catch (e) {
+      if (e.status !== 401) { toast('注销失败，设备仍是登录状态：' + e.message); return; }
+    }
     showLogin('', '已注销');
   };
   openSheet('设置', h('div', { class: 'settings' },
