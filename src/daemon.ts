@@ -78,7 +78,7 @@ export class BridgeDaemon {
   private pendingPerms = new Map<string, {
     resolve: (d: PermissionDecision) => void; sessionId: string; timer: NodeJS.Timeout;
     kind: 'choice' | 'permission'; // 选择卡片（AskUserQuestion）还是通用审批卡片
-    cardMessageId?: string; // 审批卡片自身的消息 id，超时后用来刷成终态
+    cardSent?: Promise<string>; // 审批卡片的消息 id（发送中或已发出），回答后用来刷成终态
     view: PendingView;            // 给手机网页展示用
     feishuTimer?: NodeJS.Timeout; // 延迟发飞书卡片的定时器
   }>();
@@ -734,10 +734,8 @@ export class BridgeDaemon {
   private expirePending(sessionId: string): void {
     for (const [requestId, p] of [...this.pendingPerms]) {
       if (p.sessionId !== sessionId) continue;
-      this.resolvePermission(requestId, { behavior: 'deny', message: '用户已停止当前轮次' });
-      if (p.cardMessageId) {
-        this.send('pending card stopped', this.feishu.updateCard(p.cardMessageId, resolvedCard({ title: '🛑 轮次已停止', ok: false })));
-      }
+      this.resolvePermission(requestId, { behavior: 'deny', message: '用户已停止当前轮次' },
+        { label: 'pending card stopped', card: resolvedCard({ title: '🛑 轮次已停止', ok: false }) });
     }
   }
 
@@ -833,14 +831,16 @@ export class BridgeDaemon {
 
     return new Promise<PermissionDecision>(resolve => {
       const timer = setTimeout(() => {
-        const cardId = this.pendingPerms.get(requestId)?.cardMessageId;
-        if (this.resolvePermission(requestId, { behavior: 'deny', message: '审批超时（30 分钟）' }) && cardId) {
-          this.send('timeout card update', this.feishu.updateCard(cardId, resolvedCard({ title: '⌛ 审批超时（30 分钟），已拒绝', ok: false })));
-        }
+        this.resolvePermission(requestId, { behavior: 'deny', message: '审批超时（30 分钟）' },
+          { label: 'timeout card update', card: resolvedCard({ title: '⌛ 审批超时（30 分钟），已拒绝', ok: false }) });
       }, PERMISSION_TIMEOUT_MS);
       timer.unref?.();
-      const sendCard = () => this.send('permission card', this.feishu.sendCard(this.to(req.sessionId), card)
-        .then(({ messageId }) => { const p = this.pendingPerms.get(requestId); if (p) p.cardMessageId = messageId; }));
+      const sendCard = () => {
+        const sent = this.feishu.sendCard(this.to(req.sessionId), card).then(r => r.messageId);
+        const p = this.pendingPerms.get(requestId);
+        if (p) p.cardSent = sent;
+        this.send('permission card', sent);
+      };
       // 页面在前台且这一轮是网页发起的：用户大概率直接在网页上点，飞书卡片晚一点再发，到时还没处理才发
       let feishuTimer: NodeJS.Timeout | undefined;
       if (this.turnOrigin.get(req.sessionId) === 'web' && this.pageVisible) {
@@ -848,7 +848,7 @@ export class BridgeDaemon {
         feishuTimer.unref?.();
       }
       this.pendingPerms.set(requestId, {
-        resolve, sessionId: req.sessionId, timer, kind: isChoice ? 'choice' : 'permission', view, feishuTimer,
+        resolve, sessionId: req.sessionId, timer, kind: q ? 'choice' : 'permission', view, feishuTimer,
       });
       if (!feishuTimer) sendCard();
       this.emit({ type: 'permission', sessionId: req.sessionId, requestId, state: 'pending' });
@@ -862,23 +862,21 @@ export class BridgeDaemon {
     const latest = [...this.pendingPerms.entries()].filter(([, p]) => p.sessionId === sessionId).pop();
     if (!latest) return false;
     const [requestId, p] = latest;
-    const cardId = p.cardMessageId;
     const choice = p.kind === 'choice';
     this.resolvePermission(requestId, {
       behavior: 'deny',
       message: choice
         ? `用户没有选择给出的选项，而是在飞书上直接回复：「${text}」。请按这个回复继续执行，不要重复询问。`
         : `用户拒绝了这次操作，并在飞书上补充说明：「${text}」。请按说明调整后继续。`,
+    }, {
+      label: 'pending card answered',
+      card: resolvedCard({ title: choice ? '✍️ 已直接回答' : '✏️ 已拒绝并补充说明', ok: choice, detail: text }),
     });
-    if (cardId) {
-      this.send('pending card answered', this.feishu.updateCard(cardId, resolvedCard({
-        title: choice ? '✍️ 已直接回答' : '✏️ 已拒绝并补充说明', ok: choice, detail: text,
-      })));
-    }
     return true;
   }
 
-  resolvePermission(requestId: string, d: PermissionDecision): boolean {
+  // final：不是点飞书卡片回答时，要把那张卡片刷成的终态；卡片还在发送途中就等拿到消息 id 再刷
+  resolvePermission(requestId: string, d: PermissionDecision, final?: { label: string; card: object }): boolean {
     const pending = this.pendingPerms.get(requestId);
     if (!pending) return false; // 幂等：重复点击/超时后点击均忽略
     clearTimeout(pending.timer);
@@ -886,6 +884,10 @@ export class BridgeDaemon {
     this.pendingPerms.delete(requestId);
     this.handles.get(pending.sessionId)?.resumeTimeout();
     pending.resolve(d);
+    if (final) {
+      // 卡片发送失败已在发送处记日志，这里不用再处理
+      void pending.cardSent?.then(id => this.send(final.label, this.feishu.updateCard(id, final.card)), () => {});
+    }
     this.emit({ type: 'permission', sessionId: pending.sessionId, requestId, state: 'resolved' });
     this.emit({ type: 'session', sessionId: pending.sessionId });
     return true;
@@ -1013,6 +1015,7 @@ export class BridgeDaemon {
       endProgress(false); // 被停止等没走到 result 的情况
       clearInterval(respawnTimer);
       this.handles.delete(sessionId);
+      this.expirePending(sessionId); // 进程崩溃/被杀时挂着的审批没人等了；须在补投下一条之前清掉
       const cur = this.reg.getSession(sessionId);
       if (cur && cur.state === 'bridge-running') {
         // 飞书驱动的轮次已经实时推过，消费掉偏移避免本地进展推送重复
@@ -1157,7 +1160,6 @@ export class BridgeDaemon {
   webAnswer(requestId: string, answer: PermissionAnswer): boolean {
     const p = this.pendingPerms.get(requestId);
     if (!p) return false;
-    const cardId = p.cardMessageId;
     let decision: PermissionDecision; let title: string; let ok = true;
     if ('choice' in answer) {
       decision = { behavior: 'deny', message: `用户已在手机网页上选择：「${answer.choice}」。请按该选择继续执行，不要重复询问。` };
@@ -1172,8 +1174,7 @@ export class BridgeDaemon {
       };
       title = '⛔ 已拒绝（手机网页）'; ok = false;
     }
-    this.resolvePermission(requestId, decision);
-    if (cardId) this.send('web answered card', this.feishu.updateCard(cardId, resolvedCard({ title, ok })));
+    this.resolvePermission(requestId, decision, { label: 'web answered card', card: resolvedCard({ title, ok }) });
     return true;
   }
 

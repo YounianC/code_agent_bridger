@@ -1171,6 +1171,7 @@ test('Feishu-origin permission is carded immediately; answering a choice on the 
   await startSession('s1', transcriptWith('x'), '/p/app');
   await select('s1');
   await msg('帮我选个方案');
+  daemon.setPageVisible(true); // 页面在前台也一样：是否延迟只看这一轮是不是网页发起的
   const pending = daemon.handlePermissionRequest({
     sessionId: 's1', toolName: 'AskUserQuestion',
     input: { questions: [{ question: '用哪个方案？', options: [{ label: '方案 A', description: '快' }, { label: '方案 B' }] }] },
@@ -1185,4 +1186,51 @@ test('Feishu-origin permission is carded immediately; answering a choice on the 
   await tick();
   const update = feishu.sent.find(s => s.kind === 'update' && s.target === card.id)!;
   expect(str(update.content)).toContain('已选择：方案 B');
+});
+
+test('a web answer given while the card is still being sent is applied to the card once it arrives', async () => {
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  await select('s1');
+  let arrive!: () => void;
+  const sendCard = feishu.sendCard.bind(feishu);
+  feishu.sendCard = async (to, card) => {
+    await new Promise<void>(r => { arrive = r; });
+    return sendCard(to, card);
+  };
+  const pending = daemon.handlePermissionRequest({ sessionId: 's1', toolName: 'Bash', input: { command: 'ls' } });
+  await tick();
+  expect(daemon.webAnswer(daemon.pendingOf('s1')!.requestId, { decision: 'allow' })).toBe(true);
+  expect(await pending).toEqual({ behavior: 'allow' });
+  arrive();
+  await tick();
+  const card = lastOf('card')!;
+  const updates = feishu.sent.filter(s => s.kind === 'update' && s.target === card.id);
+  expect(updates.length).toBe(1);
+  expect(str(updates[0].content)).toContain('已允许（手机网页）');
+});
+
+test('a run that ends on its own expires its pending request: no late card, nothing left to answer', async () => {
+  daemon = makeDaemon({ permissionCardDelayMs: 40 });
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  daemon.setPageVisible(true);
+  await daemon.webSend('s1', '删掉临时文件');
+  const pending = daemon.handlePermissionRequest({ sessionId: 's1', toolName: 'Bash', input: { command: 'rm -rf tmp' } });
+  await tick();
+  runs[runs.length - 1].handle.finish(false);
+  await tick(80);
+  expect(feishu.sent.filter(s => s.kind === 'card').length).toBe(0);
+  expect(daemon.pendingOf('s1')).toBeNull();
+  expect((await pending).behavior).toBe('deny');
+});
+
+test('a typed reply to AskUserQuestion without options is still a direct answer, not a refusal', async () => {
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  await select('s1');
+  const pending = daemon.handlePermissionRequest({
+    sessionId: 's1', toolName: 'AskUserQuestion', input: { questions: [{ question: '叫什么名字？' }] },
+  });
+  await tick();
+  expect(daemon.pendingOf('s1')!.kind).toBe('permission'); // 网页按通用审批展示
+  await msg('叫 bridge');
+  expect((await pending).message).toContain('直接回复：「叫 bridge」');
 });
