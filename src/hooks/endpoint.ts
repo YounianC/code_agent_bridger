@@ -8,6 +8,8 @@ export interface EndpointHandlers {
   getLoginLink?(): string | null;
 }
 
+const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
 function readBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     let d = ''; req.on('data', c => d += c); req.on('end', () => resolve(d)); req.on('error', reject);
@@ -28,7 +30,9 @@ export class BridgeServer {
         } else if (req.method === 'GET' && req.url === '/status') {
           res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(this.handlers.getStatus()));
         } else if (req.method === 'GET' && req.url === '/web/login-link') {
-          // 只有本机能访问这个端口，本来就是受信任的：给本机调试发一个登录链接
+          // 给本机调试发一个登录链接。端口只监听本机还不够：浏览器里的网页能靠 DNS 重绑定读到响应，
+          // 而令牌在公网隧道上同样有效，所以要求 Host 是本机地址
+          if (!LOCAL_HOSTS.has((req.headers.host ?? '').replace(/:\d+$/, ''))) { res.writeHead(403).end(); return; }
           const url = this.handlers.getLoginLink?.() ?? null;
           if (url) res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ url }));
           else res.writeHead(404).end();

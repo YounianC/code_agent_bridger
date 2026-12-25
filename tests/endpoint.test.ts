@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'vitest';
+import http from 'node:http';
 import { BridgeServer } from '../src/hooks/endpoint.js';
 import type { HookEvent } from '../src/types.js';
 
@@ -44,4 +45,23 @@ test('GET /web/login-link returns the local login link, 404 when unavailable', a
   expect(await (await fetch('http://127.0.0.1:18752/web/login-link')).json()).toEqual({ url: link });
   link = null;
   expect((await fetch('http://127.0.0.1:18752/web/login-link')).status).toBe(404);
+});
+
+test('GET /web/login-link rejects a foreign Host without issuing a link', async () => {
+  let issued = 0;
+  server = new BridgeServer({
+    onHookEvent: () => {}, onPermissionRequest: async () => ({ behavior: 'allow' }), getStatus: () => ({}),
+    getLoginLink: () => { issued++; return 'http://127.0.0.1:8748/#/login?t=abc'; },
+  });
+  await server.listen(18752);
+  // fetch 不允许自定义 Host，用 http.request
+  const statusFor = (host: string) => new Promise<number>((resolve, reject) => {
+    http.request({ host: '127.0.0.1', port: 18752, path: '/web/login-link', headers: { host } }, res => {
+      res.resume(); resolve(res.statusCode!);
+    }).on('error', reject).end();
+  });
+  expect(await statusFor('evil.example:18752')).toBe(403);
+  expect(await statusFor('127.0.0.1.evil.example')).toBe(403);
+  expect(issued).toBe(0);
+  for (const host of ['127.0.0.1:18752', 'localhost:18752', '[::1]:18752']) expect(await statusFor(host)).toBe(200);
 });
