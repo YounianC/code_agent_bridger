@@ -1,0 +1,730 @@
+// 手机网页客户端：原生 ES 模块，不打包。
+// 聊天内容都从接口拉（转录是唯一来源），事件流只是「有变化」的通知。
+import { marked } from '/vendor/marked.js';
+import DOMPurify from '/vendor/purify.js';
+
+const $app = document.getElementById('app');
+const $sheet = document.getElementById('sheet-root');
+const $toast = document.getElementById('toast');
+const $ = id => document.getElementById(id);
+
+const state = {
+  project: localStorage.getItem('bridge.project') || '',             // 项目筛选（目录）；空串是全部
+  extraDirs: JSON.parse(localStorage.getItem('bridge.dirs') || '[]'), // 手动添加、还没有会话的项目目录
+  groups: null,   // 会话列表的四组
+  projects: [],
+  query: '', searching: false,
+  chat: null,     // 打开着的会话，见 openChat
+  es: null, retry: 0, retryTimer: null,
+};
+
+// ---- 小工具 ----
+
+// 建 DOM 节点。文字一律当文本插入、不拼 HTML：来自转录的内容不会被当成标签执行
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children.flat()) if (c != null && c !== false && c !== '') el.append(c);
+  return el;
+}
+
+// 内容没变就不重画：定时刷新时不丢正在进行的点击，也不重置卡片里的滚动位置
+function redraw(el, data, build) {
+  const key = JSON.stringify(data);
+  if (el.drawnKey === key) return;
+  el.drawnKey = key;
+  el.replaceChildren(...build().filter(Boolean));
+}
+
+// 图标用内联 SVG：⌕、⚙ 这类字符在不同手机字体里大小不一，还可能变成 emoji
+const ICONS = {
+  search: ['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Z', 'm16 16 4.5 4.5'],
+  settings: ['M4 7h9M19 7h1M4 17h1M11 17h9', 'M16 4.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Z', 'M8 14.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Z'],
+};
+function icon(name) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'icon');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of ICONS[name]) {
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', d);
+    svg.append(path);
+  }
+  return svg;
+}
+
+const enc = encodeURIComponent;
+const onLoginPage = () => location.hash.startsWith('#/login');
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} : {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  }).catch(() => { throw new Error('网络不通'); }); // 浏览器自带的报错是英文
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && path !== '/api/login' && !onLoginPage()) showLogin('', '需要先登录');
+  if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status });
+  return data;
+}
+
+let toastTimer;
+function toast(text) {
+  $toast.textContent = text;
+  $toast.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $toast.classList.remove('show'), 3200);
+}
+
+function ago(ts) {
+  const s = Math.max(0, (Date.now() - ts) / 1000);
+  if (s < 60) return '刚刚';
+  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
+  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
+  if (s < 86400 * 7) return `${Math.floor(s / 86400)} 天前`;
+  return new Date(ts).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+}
+
+// 正文里的 HTML 标签按原样显示成文字：聊的就是代码，标签不该消失；
+// 真渲染出来的话，<style> 会改掉整个页面，id="tail" 会和页面自己的元素撞名
+const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+marked.use({ renderer: {
+  html: ({ text }) => (/^<br\s*\/?>$/i.test(text.trim()) ? '<br>' : esc(text)), // 表格里换行常用 <br>
+  // CSP 不允许加载外部图片，本机路径的图片网页也读不到：网址变成链接，其余只留文字
+  image: ({ href, text }) => (/^https?:/i.test(href) ? `<a href="${esc(href)}">🖼️ ${esc(text || href)}</a>` : `🖼️ ${esc(text || href)}`),
+} });
+
+// Markdown 先渲染再消毒；链接一律新窗口打开
+DOMPurify.addHook('afterSanitizeAttributes', node => {
+  if (node.tagName === 'A') { node.setAttribute('target', '_blank'); node.setAttribute('rel', 'noopener noreferrer'); }
+});
+function mdNode(text) {
+  const el = h('div', { class: 'md' });
+  el.innerHTML = DOMPurify.sanitize(marked.parse(text, { gfm: true, breaks: true }));
+  return el;
+}
+
+const DRIVER = { web: '手机', feishu: '飞书', desktop: '电脑' };
+function statusText(s) {
+  if (s.status === 'pending') return '需要你处理';
+  if (s.status === 'running') return s.driver ? `运行中 · ${DRIVER[s.driver]}` : '运行中';
+  return s.status === 'open' ? '电脑上已打开' : '';
+}
+
+function openSheet(title, body) {
+  closeSheet();
+  $sheet.append(h('div', { class: 'overlay', onclick: e => { if (e.target === e.currentTarget) closeSheet(); } },
+    h('div', { class: 'sheet', role: 'dialog', 'aria-label': title },
+      h('div', { class: 'sheet-head' }, h('h2', {}, title),
+        h('button', { class: 'icon-btn', type: 'button', 'aria-label': '关闭', onclick: closeSheet }, '✕')),
+      body)));
+}
+function closeSheet() { $sheet.replaceChildren(); }
+
+// 服务端给的项目，加上手动添加、还没有会话的目录
+function allProjects() {
+  const known = new Set(state.projects.map(p => p.dir));
+  return [...state.projects, ...state.extraDirs.filter(d => !known.has(d))
+    .map(d => ({ dir: d, name: d.split('/').filter(Boolean).pop() || d, sessions: 0, running: 0, pending: 0 }))];
+}
+
+// ---- 登录 ----
+
+function showLogin(token, message) {
+  stopStream();
+  state.chat = null; state.groups = null;
+  closeSheet();
+  history.replaceState(null, '', '#/login'); // 令牌不留在地址栏和历史记录里
+  document.title = 'Bridge';
+  const btn = h('button', { class: 'btn primary block', onclick: async () => {
+    btn.disabled = true; btn.textContent = '登录中…';
+    try {
+      await api('/api/login', { token });
+      history.replaceState(null, '', '#/');
+      route();
+    } catch (e) {
+      showLogin('', e.status === 429 ? '尝试次数过多，请 10 分钟后再试' : '链接已失效或已被使用');
+    }
+  } }, '登录此设备');
+  $app.replaceChildren(h('main', { class: 'login' },
+    h('img', { class: 'logo', src: '/icon.svg', alt: '' }),
+    h('h1', {}, 'Bridge'),
+    h('p', { class: 'muted' }, '在手机上操作电脑里的 Claude Code 会话'),
+    message && h('p', { class: 'warn' }, message),
+    token ? btn : h('p', { class: 'hint' }, '在飞书给机器人发「网页」，点卡片上的按钮登录。'),
+    token && h('p', { class: 'hint' }, '登录后 30 天内这台设备免登录。链接只能使用一次。')));
+}
+
+// ---- 路由 ----
+
+function route() {
+  const hash = location.hash || '#/';
+  if (hash.startsWith('#/login')) return showLogin(new URLSearchParams(hash.split('?')[1] || '').get('t') || '');
+  closeSheet();
+  startStream();
+  const m = /^#\/s\/([^/?]+)/.exec(hash);
+  return m ? openChat(decodeURIComponent(m[1])) : openList();
+}
+
+// ---- 事件流 ----
+
+const BACKOFF = [1000, 2000, 5000, 10000];
+
+function setOffline(offline) {
+  document.body.classList.toggle('offline', offline);
+  renderSub();
+}
+
+function startStream() {
+  if (state.es) return;
+  clearTimeout(state.retryTimer);
+  const es = new EventSource('/api/events');
+  state.es = es;
+  es.onopen = () => {
+    state.retry = 0;
+    setOffline(false);
+    reportVisible();
+    if (state.chat) pullNew(); // 断线期间可能漏了通知，重连后补拉
+    scheduleListRefresh(0);
+  };
+  es.onmessage = e => { try { onEvent(JSON.parse(e.data)); } catch { /* 忽略坏数据 */ } };
+  es.onerror = () => {
+    es.close();
+    state.es = null;
+    setOffline(true);
+    const wait = BACKOFF[Math.min(state.retry++, BACKOFF.length - 1)];
+    state.retryTimer = setTimeout(async () => {
+      // 先用普通接口确认登录还有效：失效会跳登录页；网络不通则继续退避重连
+      try { await api('/api/projects'); } catch (e) { if (e.status === 401) return; }
+      if (!onLoginPage() && document.visibilityState === 'visible') startStream();
+    }, wait);
+  };
+}
+
+function stopStream() {
+  clearTimeout(state.retryTimer);
+  state.es?.close();
+  state.es = null;
+  setOffline(false);
+}
+
+function onEvent(ev) {
+  const c = state.chat;
+  const mine = c && c.id === ev.sessionId;
+  if (ev.type === 'notice') { if (mine) addNote(ev.text); return; }
+  if (mine) pullNew();
+  scheduleListRefresh(ev.type === 'activity' ? 1500 : 300);
+}
+
+let listTimer = null;
+function scheduleListRefresh(delay) {
+  if (listTimer) return;
+  listTimer = setTimeout(() => { listTimer = null; refreshList().catch(() => {}); }, delay);
+}
+
+// 告诉服务端页面是否在前台：它据此决定要不要往飞书发提醒
+function reportVisible() {
+  fetch('/api/visibility', {
+    method: 'POST', keepalive: true, headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ visible: document.visibilityState === 'visible' }),
+  }).catch(() => {});
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (onLoginPage()) return;
+  if (document.visibilityState === 'visible') { startStream(); return; } // 连上后会上报可见并补拉数据
+  reportVisible();
+  stopStream(); // 手机浏览器在后台时连接不可靠：主动断开，回到前台再连
+});
+
+// 兜底轮询：事件流经过隧道可能被缓冲或中断。有轮次在跑的会话每 4 秒拉一次增量，列表每 30 秒刷新一次
+setInterval(() => {
+  const c = state.chat;
+  if (document.visibilityState === 'visible' && !onLoginPage() && c && ['running', 'pending'].includes(c.session?.status)) pullNew();
+}, 4000);
+setInterval(() => {
+  if (document.visibilityState === 'visible' && !onLoginPage() && !state.chat) scheduleListRefresh(0);
+}, 30000);
+
+// ---- 会话列表 ----
+
+async function refreshList() {
+  const q = state.project ? `?project=${enc(state.project)}` : '';
+  const [groups, projects] = await Promise.all([api('/api/sessions' + q), api('/api/projects')]);
+  state.projects = projects;
+  if (state.project && !allProjects().some(p => p.dir === state.project)) {
+    // 筛选的项目已经不存在了：退回全部
+    state.project = '';
+    localStorage.setItem('bridge.project', '');
+    return refreshList();
+  }
+  state.groups = groups;
+  if (onLoginPage()) return;
+  if (state.chat) renderStrip(); else renderList();
+}
+
+function setProject(dir) {
+  state.project = dir;
+  localStorage.setItem('bridge.project', dir);
+  closeSheet();
+  refreshList().catch(e => toast('加载失败：' + e.message));
+}
+
+function openList() {
+  state.chat = null;
+  document.title = 'Bridge';
+  if (state.groups) renderList();
+  else $app.replaceChildren(h('main', { class: 'page' }, h('p', { class: 'empty' }, '加载中…')));
+  refreshList().catch(e => { if (e.status !== 401) toast('加载失败：' + e.message); });
+}
+
+// 页面骨架只建一次，之后只重画会变的部分：搜索框不会因为列表刷新而丢掉焦点
+function renderList() {
+  if (!$('groups')) {
+    $app.replaceChildren(h('main', { class: 'page' },
+      h('header', { class: 'top' },
+        h('button', { id: 'switcher', class: 'switcher', 'aria-label': '切换项目', onclick: openProjects }),
+        h('button', { class: 'icon-btn', 'aria-label': '搜索', onclick: toggleSearch }, icon('search')),
+        h('button', { class: 'icon-btn', 'aria-label': '设置', onclick: openSettings }, icon('settings'))),
+      h('p', { id: 'sub', class: 'sub' }),
+      h('input', {
+        id: 'search', class: 'field', type: 'search', placeholder: '搜索标题或项目', 'aria-label': '搜索会话',
+        hidden: !state.searching, value: state.query, oninput: e => { state.query = e.target.value; renderGroups(); },
+      }),
+      h('div', { id: 'groups' }),
+      h('button', { class: 'fab', onclick: openNewSession }, '＋ 新会话')));
+  }
+  const proj = allProjects().find(p => p.dir === state.project);
+  $('switcher').replaceChildren(h('span', { class: 'switcher-name' }, proj ? proj.name : '全部项目'), h('span', { class: 'caret' }, '▾'));
+  renderSub();
+  renderGroups();
+}
+
+function renderSub() {
+  const el = $('sub');
+  if (!el || !state.groups) return;
+  const offline = document.body.classList.contains('offline');
+  const n = state.groups.running.length;
+  el.replaceChildren(h('span', { class: 'dot ' + (offline ? 'pending' : 'running') }),
+    (offline ? 'Mac 连接中断' : 'Mac 在线') + (n ? ` · ${n} 个会话运行中` : ''));
+}
+
+function toggleSearch() {
+  state.searching = !state.searching;
+  const el = $('search');
+  el.hidden = !state.searching;
+  if (state.searching) { el.focus(); return; }
+  state.query = ''; el.value = '';
+  renderGroups();
+}
+
+function sessionRow(s) {
+  return h('a', { class: 'row', href: `#/s/${enc(s.id)}` },
+    h('span', { class: 'dot ' + s.status }),
+    h('div', { class: 'row-main' },
+      h('div', { class: 'row-title' }, s.title),
+      h('div', { class: 'row-meta' }, [s.project, statusText(s), ago(s.lastAt), s.queued ? `排队 ${s.queued}` : ''].filter(Boolean).join(' · ')),
+      s.preview && h('div', { class: 'row-preview' }, s.preview)));
+}
+
+// 挂起请求的操作按钮：审批是「拒绝 / 允许」，选择题是一排选项
+function pendingActions(p) {
+  if (p.kind === 'choice') {
+    return h('div', { class: 'options' }, p.options.map(o => h('button', { class: 'btn option', onclick: () => answer(p.requestId, { choice: o.label }) },
+      h('strong', {}, o.label), o.description && h('span', {}, o.description))));
+  }
+  return h('div', { class: 'actions' },
+    h('button', { class: 'btn', onclick: () => answer(p.requestId, { decision: 'deny' }) }, '拒绝'),
+    h('button', { class: 'btn primary', onclick: () => answer(p.requestId, { decision: 'allow' }) }, '允许'));
+}
+
+function attentionCard(s) {
+  const p = s.pending;
+  return h('div', { class: 'attn' },
+    h('a', { class: 'attn-head', href: `#/s/${enc(s.id)}` },
+      h('div', { class: 'row-title' }, s.title),
+      h('div', { class: 'row-meta' }, [s.project, p.kind === 'choice' ? '等你选择' : `请求执行 ${p.toolName}`].filter(Boolean).join(' · '))),
+    h('pre', { class: 'attn-body' }, p.preview),
+    pendingActions(p));
+}
+
+function renderGroups() {
+  const g = state.groups;
+  const q = state.query.trim().toLowerCase();
+  const pick = list => (q ? list.filter(s => s.title.toLowerCase().includes(q) || s.project.toLowerCase().includes(q)) : list);
+  const section = (title, list, body) => list.length > 0 && h('section', { class: 'group' },
+    h('h2', {}, title, h('span', { class: 'count' }, String(list.length))), body(list));
+  const card = list => h('div', { class: 'card' }, list.map(sessionRow));
+  // 分钟数也算进去：「几分钟前」这类文字要跟着走
+  redraw($('groups'), [g, q, state.project, Math.floor(Date.now() / 60000)], () => {
+    const parts = [
+      section('需要你处理', pick(g.attention), list => list.map(attentionCard)),
+      section('运行中', pick(g.running), card),
+      section('置顶', pick(g.pinned), card),
+      section('最近', pick(g.recent), card),
+    ].filter(Boolean);
+    const empty = text => h('p', { class: 'empty' }, text);
+    if (q) return parts.length ? parts : [empty('没有匹配的会话')];
+    // 「需要你处理」「运行中」不受项目筛选影响，有内容也可能全是别的项目的
+    const mine = [...g.attention, ...g.running, ...g.pinned, ...g.recent].some(s => s.projectDir === state.project);
+    if (state.project && !mine) return [...parts, empty('这个项目下还没有会话')];
+    return parts.length ? parts : [empty('还没有会话')];
+  });
+}
+
+async function answer(requestId, body) {
+  try { await api(`/api/permissions/${enc(requestId)}`, body); }
+  catch (e) { toast(e.status === 409 ? '这个请求已经处理过了' : '提交失败：' + e.message); }
+  if (state.chat) pullNew();
+  scheduleListRefresh(0);
+}
+
+// ---- 聊天页 ----
+
+async function openChat(id) {
+  const c = {
+    id, items: [], startCursor: 0, endCursor: 0, queued: [], session: null,
+    sending: [], failed: [],             // 已发出还没落地的消息、发送失败的消息
+    pulling: false, again: false, loadingOlder: false,
+  };
+  state.chat = c;
+  $app.replaceChildren(h('main', { class: 'chat' }, h('p', { class: 'empty' }, '加载中…')));
+  try {
+    const r = await api(`/api/sessions/${enc(id)}/history`);
+    if (state.chat !== c) return;
+    Object.assign(c, { items: r.items, startCursor: r.startCursor, endCursor: r.endCursor, queued: r.queued, session: r.session });
+    c.notices = r.notices ?? []; // 首屏带回来的系统提示（如 daemon 重启导致上一轮中断）
+  } catch (e) {
+    if (state.chat !== c || e.status === 401) return;
+    toast(e.status === 404 ? '这个会话不存在了' : '加载失败：' + e.message);
+    location.hash = '#/';
+    return;
+  }
+  renderChat();
+  c.notices.forEach(addNote);
+  if (!state.groups) refreshList().catch(() => {});
+}
+
+function itemNode(it) {
+  if (it.kind === 'user') return h('div', { class: 'msg user' }, h('div', { class: 'bubble' }, it.text));
+  if (it.kind === 'assistant') return h('div', { class: 'msg assistant' }, mdNode(it.text));
+  return h('details', { class: 'tools' },
+    h('summary', {}, `已完成 ${it.steps.length} 步 · ${it.steps[it.steps.length - 1]}`),
+    h('ul', {}, it.steps.map(s => h('li', {}, s))));
+}
+
+function renderChat() {
+  const c = state.chat;
+  const ta = h('textarea', { rows: '1', placeholder: '发消息…', 'aria-label': '消息', oninput: () => {
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight, 140) + 'px';
+  } });
+  $app.replaceChildren(h('main', { class: 'chat' },
+    h('header', { class: 'chat-top' },
+      h('a', { class: 'icon-btn', href: '#/', 'aria-label': '返回会话列表' }, '‹'),
+      h('div', { id: 'chat-head', class: 'chat-head' }),
+      h('button', { id: 'stop', class: 'btn small danger', type: 'button', hidden: true, onclick: stopTurn }, '停止')),
+    h('p', { id: 'desk-note', class: 'banner', hidden: true }, '这个会话正在电脑上运行：现在发的消息会排队，电脑上跑完后自动发送'),
+    h('nav', { id: 'strip', class: 'strip', 'aria-label': '其他会话' }),
+    h('div', { id: 'msgs', class: 'msgs', onscroll: onMsgsScroll }, h('div', { id: 'older' }), h('div', { id: 'items' }), h('div', { id: 'tail' })),
+    h('button', { id: 'fresh', class: 'fresh', type: 'button', hidden: true, onclick: scrollBottom }, '有新消息 ↓'),
+    h('form', { class: 'composer', onsubmit: e => {
+      e.preventDefault();
+      const text = ta.value.trim();
+      if (!text) return;
+      ta.value = ''; ta.style.height = 'auto';
+      sendText(text);
+    } }, ta, h('button', { class: 'btn primary send', type: 'submit' }, '发送'))));
+  $('items').append(...c.items.map(itemNode));
+  renderHead(); renderStrip(); renderOlder(); renderTail();
+  scrollBottom();
+  // 弹出键盘、输入框长高都会压矮消息区：本来停在底部的话继续停在底部，不让最新的消息被挡住
+  const box = $('msgs');
+  c.stick = true;
+  new ResizeObserver(() => { if (c.stick && box.isConnected) box.scrollTop = box.scrollHeight; }).observe(box);
+}
+
+function renderHead() {
+  const s = state.chat.session;
+  $('chat-head').replaceChildren(
+    h('div', { class: 'row-title' }, s.title),
+    h('div', { class: 'row-meta' }, h('span', { class: 'dot ' + s.status }), [s.project, statusText(s)].filter(Boolean).join(' · ')));
+  $('stop').hidden = !(s.driver === 'web' || s.driver === 'feishu'); // 电脑上跑的轮次不能远程停
+  $('desk-note').hidden = s.driver !== 'desktop';
+  document.title = `${s.title} · Bridge`;
+}
+
+// 快捷切换条：别的会话里需要处理的、正在跑的，点一下就切过去
+function renderStrip() {
+  const el = $('strip');
+  const g = state.groups;
+  if (!el || !g) return;
+  const others = [...g.attention, ...g.running].filter(s => s.id !== state.chat.id);
+  el.hidden = others.length === 0;
+  el.replaceChildren(...others.map(s => h('a', { class: 'pill ' + s.status, href: `#/s/${enc(s.id)}` },
+    h('span', { class: 'dot ' + s.status }), s.title)));
+}
+
+function renderOlder() {
+  const c = state.chat;
+  $('older').replaceChildren(...(c.startCursor > 0
+    ? [h('button', { class: 'btn ghost block', onclick: loadOlder }, '加载更早的消息')] : []));
+}
+
+async function loadOlder() {
+  const c = state.chat;
+  if (c.loadingOlder || c.startCursor === 0) return;
+  c.loadingOlder = true;
+  try {
+    const r = await api(`/api/sessions/${enc(c.id)}/history?before=${c.startCursor}`);
+    if (state.chat !== c) return;
+    const box = $('msgs');
+    const prevHeight = box.scrollHeight;
+    c.items.unshift(...r.items);
+    c.startCursor = r.startCursor;
+    $('items').prepend(...r.items.map(itemNode));
+    renderOlder();
+    box.scrollTop += box.scrollHeight - prevHeight; // 保持正在看的位置不跳
+  } catch (e) {
+    toast('加载失败：' + e.message);
+  } finally {
+    c.loadingOlder = false;
+  }
+}
+
+// 滚到顶部自动加载更早的；回到底部就收起「有新消息」
+function onMsgsScroll() {
+  if (!$('msgs')) return; // 刚切走，旧页面迟到的滚动事件
+  state.chat.stick = nearBottom();
+  if (state.chat.stick) $('fresh').hidden = true;
+  if ($('msgs').scrollTop < 80) loadOlder();
+}
+
+function pendingCard(p) {
+  return h('div', { class: 'attn in-chat' },
+    h('div', { class: 'row-title' }, p.kind === 'choice' ? '需要你选择' : `请求执行 ${p.toolName}`),
+    h('pre', { class: 'attn-body' }, p.preview),
+    pendingActions(p),
+    h('p', { class: 'hint' }, p.kind === 'choice' ? '也可以直接在下面输入你的回答' : '在下面输入文字 = 拒绝并补充说明'));
+}
+
+// 消息列表的尾巴：排队、发送中、发送失败的消息，待处理的请求，运行状态
+function renderTail() {
+  const c = state.chat;
+  const s = c.session;
+  const waiting = [...c.queued.map(t => [t, '排队中']), ...c.sending.map(t => [t, '发送中'])];
+  redraw($('tail'), [waiting, c.failed, s.pending, s.status, s.driver], () => [
+    ...waiting.map(([t, tag]) => h('div', { class: 'msg user waiting' }, h('div', { class: 'bubble' }, t), h('span', { class: 'tag' }, tag))),
+    ...c.failed.map(t => h('button', { class: 'msg user failed', type: 'button', onclick: () => {
+      c.failed = c.failed.filter(x => x !== t);
+      sendText(t);
+    } }, h('div', { class: 'bubble' }, t), h('span', { class: 'tag' }, '发送失败，点一下重试'))),
+    s.pending && pendingCard(s.pending),
+    s.status === 'running' && h('div', { class: 'working' },
+      h('span', { class: 'spinner' }), s.driver === 'desktop' ? '电脑上正在运行…' : '正在运行…'),
+  ]);
+}
+
+function nearBottom() {
+  const b = $('msgs');
+  return !b || b.scrollHeight - b.scrollTop - b.clientHeight < 120;
+}
+function scrollBottom() {
+  const b = $('msgs');
+  if (!b) return;
+  b.scrollTop = b.scrollHeight;
+  $('fresh').hidden = true;
+}
+
+// 系统提示（排队原因、出错、daemon 重启等）：聊天里的一行灰字，不属于会话内容
+function addNote(text) {
+  const box = $('items');
+  if (!box) return;
+  const stick = nearBottom();
+  box.append(h('p', { class: 'note' }, text));
+  if (stick) scrollBottom();
+}
+
+function appendItems(items) {
+  const c = state.chat;
+  const box = $('items');
+  for (const it of items) {
+    const last = c.items[c.items.length - 1];
+    const lastNode = box.lastElementChild;
+    if (it.kind === 'tools' && last?.kind === 'tools' && lastNode?.classList.contains('tools')) {
+      // 上一批的最后也是工具调用：并进同一条
+      last.steps.push(...it.steps);
+      const node = itemNode(last);
+      node.open = lastNode.open;
+      lastNode.replaceWith(node);
+    } else {
+      c.items.push(it);
+      box.append(itemNode(it));
+    }
+  }
+}
+
+// 拉取游标之后的新内容，顺带更新会话状态和排队消息
+async function pullNew() {
+  const c = state.chat;
+  if (!c || !c.session) return;
+  if (c.pulling) { c.again = true; return; }
+  c.pulling = true;
+  try {
+    const r = await api(`/api/sessions/${enc(c.id)}/history?after=${c.endCursor}`);
+    if (state.chat !== c) return;
+    const stick = nearBottom();
+    c.endCursor = r.endCursor; c.queued = r.queued; c.session = r.session;
+    // 已经出现在转录或队列里的消息，不再显示「发送中」
+    const landed = [...r.items.filter(i => i.kind === 'user').map(i => i.text), ...r.queued];
+    c.sending = c.sending.filter(t => !landed.some(x => x.includes(t)));
+    appendItems(r.items);
+    renderHead(); renderTail();
+    if (stick) scrollBottom();
+    else if (r.items.length) $('fresh').hidden = false; // 往上翻着的时候不强制滚动
+  } catch (e) {
+    if (e.status === 404 && state.chat === c) { toast('这个会话不存在了'); location.hash = '#/'; }
+  } finally {
+    c.pulling = false;
+    if (c.again && state.chat === c) { c.again = false; pullNew(); }
+  }
+}
+
+// 发送后立刻显示自己的气泡；排队的原因由服务端的 notice 事件给出
+async function sendText(text) {
+  const c = state.chat;
+  c.sending.push(text);
+  renderTail(); scrollBottom();
+  try {
+    const r = await api(`/api/sessions/${enc(c.id)}/messages`, { text });
+    if (r.status === 'answered') c.sending = c.sending.filter(t => t !== text); // 当作挂起请求的回答，不会进转录
+  } catch (e) {
+    c.sending = c.sending.filter(t => t !== text);
+    if (e.status !== 401) c.failed.push(text);
+  }
+  if (state.chat !== c) return;
+  const stick = nearBottom(); // 等响应的时候用户可能已经往上翻了，不拉回来
+  renderTail();
+  if (stick) scrollBottom();
+  pullNew();
+}
+
+async function stopTurn() {
+  try { toast((await api(`/api/sessions/${enc(state.chat.id)}/stop`, {})).message); }
+  catch (e) { toast('停止失败：' + e.message); }
+  pullNew();
+}
+
+// ---- 弹层：切换项目、新会话、设置 ----
+
+function openProjects() {
+  const sub = p => (p.sessions
+    ? [`${p.sessions} 个会话`, p.running ? `${p.running} 个运行中` : '', p.pending ? `${p.pending} 个待处理` : ''].filter(Boolean).join(' · ')
+    : '还没有会话');
+  const item = (dir, name, meta) => h('button', { class: 'pick' + (state.project === dir ? ' on' : ''), onclick: () => setProject(dir) },
+    h('div', { class: 'row-title' }, name), h('div', { class: 'row-meta' }, meta));
+  const list = h('div', { class: 'picks' });
+  const draw = q => list.replaceChildren(...[
+    !q && item('', '全部项目', '不筛选'),
+    ...allProjects().filter(p => !q || p.name.toLowerCase().includes(q) || p.dir.toLowerCase().includes(q)).map(p => item(p.dir, p.name, sub(p))),
+  ].filter(Boolean));
+  draw('');
+  const dirInput = h('input', {
+    class: 'field', placeholder: '/绝对路径/到/项目目录', 'aria-label': '项目目录',
+    autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
+  });
+  openSheet('切换项目', h('div', {},
+    h('input', { class: 'field', type: 'search', placeholder: '搜索项目', 'aria-label': '搜索项目', oninput: e => draw(e.target.value.trim().toLowerCase()) }),
+    list,
+    h('label', {}, '输入路径，添加其他项目'),
+    h('form', { class: 'add', onsubmit: e => {
+      e.preventDefault();
+      const dir = dirInput.value.trim().replace(/\/+$/, '');
+      if (!dir.startsWith('/')) { toast('请输入绝对路径'); return; }
+      if (!state.extraDirs.includes(dir)) {
+        state.extraDirs.push(dir);
+        localStorage.setItem('bridge.dirs', JSON.stringify(state.extraDirs));
+      }
+      setProject(dir);
+    } }, dirInput, h('button', { class: 'btn', type: 'submit' }, '添加'))));
+}
+
+// 已经筛选了某个项目就直接输入第一句话；在「全部项目」下先选项目
+function openNewSession() {
+  const projects = allProjects();
+  if (!projects.length) { toast('还没有项目：先在「切换项目」里添加一个目录'); return; }
+  let dir = state.project;
+  const picks = h('div', { class: 'picks' });
+  const draw = () => picks.replaceChildren(...projects.map(p => h('button', {
+    type: 'button', class: 'pick' + (p.dir === dir ? ' on' : ''), onclick: () => { dir = p.dir; draw(); },
+  }, h('div', { class: 'row-title' }, p.name), h('div', { class: 'row-meta' }, p.dir))));
+  draw();
+  const ta = h('textarea', { rows: '3', placeholder: '第一条消息，说说要做什么', 'aria-label': '开场消息' });
+  const go = h('button', { class: 'btn primary block', type: 'submit' }, '开始');
+  openSheet('新会话', h('form', { class: 'new', onsubmit: async e => {
+    e.preventDefault();
+    const text = ta.value.trim();
+    if (!dir) { toast('先选一个项目'); return; }
+    if (!text) return;
+    go.disabled = true;
+    try {
+      const r = await api('/api/sessions', { projectDir: dir, text });
+      location.hash = `#/s/${enc(r.sessionId)}`;
+    } catch (err) {
+      go.disabled = false;
+      toast('创建失败：' + err.message);
+    }
+  } },
+    state.project ? h('p', { class: 'hint' }, `项目：${state.project}`) : [h('label', {}, '选择项目'), picks],
+    h('label', {}, '开场消息'), ta, go));
+}
+
+function uaName(ua) {
+  const device = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android'
+    : /Macintosh/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : '未知设备';
+  const browser = /Lark|Feishu/i.test(ua) ? '飞书' : /MicroMessenger/.test(ua) ? '微信' : /Edg\//.test(ua) ? 'Edge'
+    : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : '';
+  return browser ? `${device} · ${browser}` : device;
+}
+
+// 危险操作点两次才执行（不用浏览器自带的确认框）
+function confirmButton(label, cls, action) {
+  let armed = false;
+  const b = h('button', { class: 'btn block ' + cls, type: 'button', onclick: () => {
+    if (armed) { action(); return; }
+    armed = true;
+    b.textContent = '再点一次确认';
+    setTimeout(() => { armed = false; b.textContent = label; }, 4000);
+  } }, label);
+  return b;
+}
+
+async function openSettings() {
+  const list = h('div', { class: 'picks' }, h('p', { class: 'muted' }, '加载中…'));
+  const logout = async path => {
+    try { await api(path, {}); } catch { /* 已经失效也算注销了 */ }
+    showLogin('', '已注销');
+  };
+  openSheet('设置', h('div', { class: 'settings' },
+    h('label', {}, '已登录的设备'), list,
+    confirmButton('注销此设备', '', () => logout('/api/logout')),
+    confirmButton('注销全部设备', 'danger', () => logout('/api/logout-all'))));
+  try {
+    const devices = await api('/api/devices');
+    list.replaceChildren(...devices.map(d => h('div', { class: 'pick' },
+      h('div', { class: 'row-title' }, uaName(d.userAgent), d.current && h('span', { class: 'tag' }, '当前设备')),
+      h('div', { class: 'row-meta' }, `最近使用 ${ago(d.lastSeenAt)} · 登录于 ${new Date(d.createdAt).toLocaleDateString('zh-CN')}`))));
+  } catch {
+    list.replaceChildren(h('p', { class: 'warn' }, '加载失败'));
+  }
+}
+
+// ---- 启动 ----
+
+window.addEventListener('hashchange', route);
+route();

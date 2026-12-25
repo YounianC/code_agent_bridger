@@ -1,0 +1,185 @@
+// 前端联调用：带假数据的网页服务。不碰真实的 daemon、飞书和 ~/.claude。
+// 运行：npx tsx tests/helpers/web-demo.ts，然后打开打印出来的登录链接。
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Registry } from '../../src/db.js';
+import type { HistoryItem } from '../../src/history.js';
+import { WebAuth } from '../../src/web/auth.js';
+import {
+  BadRequestError, NotFoundError, type PendingView, type ProjectItem, type SessionGroups, type SessionView,
+  type WebBackend, type WebEvent,
+} from '../../src/web/backend.js';
+import { WebServer, vendorFiles } from '../../src/web/server.js';
+
+const PORT = 8749;
+const PAGE = 30;
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const now = Date.now();
+
+interface Demo { view: SessionView; items: HistoryItem[]; queued: string[]; pinned?: boolean }
+const sessions = new Map<string, Demo>();
+const listeners = new Set<(ev: WebEvent) => void>();
+const emit = (ev: WebEvent) => { for (const l of listeners) l(ev); };
+
+function add(id: string, title: string, projectDir: string, minutesAgo: number, items: HistoryItem[],
+  extra: Partial<SessionView> & { pinned?: boolean } = {}) {
+  const { pinned, ...view } = extra;
+  const last = [...items].reverse().find(i => i.kind === 'assistant') as { text: string } | undefined;
+  sessions.set(id, {
+    pinned, items, queued: [],
+    view: {
+      id, title, project: path.basename(projectDir), projectDir, status: 'idle', driver: null,
+      preview: (last?.text ?? '').replace(/\s+/g, ' ').slice(0, 80), lastAt: now - minutesAgo * 60_000,
+      queued: 0, pending: null, ...view,
+    },
+  });
+}
+
+const u = (text: string): HistoryItem => ({ kind: 'user', text, at: now });
+const a = (text: string): HistoryItem => ({ kind: 'assistant', text, at: now });
+const t = (...steps: string[]): HistoryItem => ({ kind: 'tools', steps, at: now });
+
+const permission: PendingView = { requestId: 'r_demo_1', kind: 'permission', toolName: 'Bash', preview: 'rm -rf dist && npm run build' };
+const choice: PendingView = {
+  requestId: 'r_demo_2', kind: 'choice', toolName: 'AskUserQuestion', preview: '缓存放在哪一层？',
+  options: [{ label: '网关层', description: '改动小，命中率一般' }, { label: '服务层', description: '命中率高，要处理失效' }, { label: '先不加' }],
+};
+
+add('s-perm', '修复登录超时', '/Users/demo/code/api-server', 2, [
+  u('登录接口偶尔超时，帮我查一下'),
+  t('🔍 Grep：login', '📖 Read：auth.ts', '📖 Read：session.ts'),
+  a('问题在 `session.ts`：每次登录都同步刷新全部会话。\n\n我准备：\n\n1. 改成懒刷新\n2. 重新构建验证\n\n```ts\nif (session.expiresAt < now) await refresh(session);\n```'),
+], { status: 'pending', driver: 'web', pending: permission });
+add('s-choice', '给商品列表加缓存', '/Users/demo/code/api-server', 6, [
+  u('商品列表接口太慢了，加个缓存'), a('加之前需要你定一下缓存放在哪一层。'),
+], { status: 'pending', driver: 'feishu', pending: choice });
+add('s-run', '手机端页面设计', '/Users/demo/code/bridge', 1, [
+  u('做一个手机端页面'), t('📖 Read：daemon.ts'), a('我先看一下现有的飞书交互。'),
+], { status: 'running', driver: 'desktop' });
+add('s-pin', '重构支付回调', '/Users/demo/code/api-server', 180, [
+  u('支付回调的重试逻辑太乱了'),
+  a('整理成了三步：\n\n| 步骤 | 说明 |\n|---|---|\n| 验签 | 失败直接拒绝 |\n| 幂等 | 按订单号去重 |\n| 入账 | 失败进重试队列 |\n\n> 重试最多 5 次，间隔指数退避。'),
+], { pinned: true, status: 'open' });
+add('s-long', '梳理发布流程文档', '/Users/demo/code/docs-site', 1500,
+  Array.from({ length: 80 }, (_, i) => (i % 2 ? a(`第 ${i} 条：这一步已经整理好了。`) : u(`第 ${i} 条：继续下一步`))));
+add('s-old', '升级依赖版本', '/Users/demo/code/docs-site', 4000, [u('把依赖升到最新'), a('已升级 12 个依赖，测试全部通过。')]);
+// 超宽内容：标题、预览要单行省略，表格和代码只在气泡内横向滚动
+add('s-wide', '把订单导出改成异步任务，顺便统一一下导出文件的命名规则和过期清理策略', '/Users/demo/code/docs-site', 5000, [
+  u('https://example.com/' + 'very-long-path-segment-'.repeat(8)),
+  a('| 字段 | 类型 | 说明 | 默认值 | 备注 |\n|---|---|---|---|---|\n| export_task_id | varchar(64) | 导出任务的唯一编号 | 无 | 由服务端生成，不接受客户端传入 |\n\n```bash\nnpm run export -- --from 2026-01-01 --to 2026-12-31 --format xlsx --output ./exports/orders.xlsx --verbose\n```'),
+]);
+
+const touch = (id: string, type: 'session' | 'activity' = 'session') => emit({ type, sessionId: id });
+
+function reply(id: string, text: string, delay = 1500) {
+  const s = sessions.get(id)!;
+  s.view.status = 'running'; s.view.driver = 'web';
+  touch(id);
+  setTimeout(() => {
+    if (s.view.status !== 'running') return; // 被停掉了
+    s.items.push(t('📖 Read：README.md', '💻 Bash：npm test'), a(text));
+    s.view.preview = text.slice(0, 80); s.view.lastAt = Date.now();
+    touch(id, 'activity');
+    const next = s.queued.shift();
+    s.view.queued = s.queued.length;
+    if (next) { s.items.push(u(next)); reply(id, `收到：${next}（演示回复）`); return; }
+    s.view.status = 'idle'; s.view.driver = null;
+    touch(id);
+  }, delay);
+}
+
+const get = (id: string) => {
+  const s = sessions.get(id);
+  if (!s) throw new NotFoundError('会话不存在');
+  return s;
+};
+
+const backend: WebBackend = {
+  listSessions(project): SessionGroups {
+    const all = [...sessions.values()].sort((x, y) => y.view.lastAt - x.view.lastAt);
+    const inProject = (s: Demo) => !project || s.view.projectDir === project;
+    const attention = all.filter(s => s.view.status === 'pending');
+    const running = all.filter(s => s.view.status === 'running');
+    const rest = all.filter(s => !attention.includes(s) && !running.includes(s) && inProject(s));
+    return {
+      attention: attention.map(s => s.view), running: running.map(s => s.view),
+      pinned: rest.filter(s => s.pinned).map(s => s.view), recent: rest.filter(s => !s.pinned).map(s => s.view),
+    };
+  },
+  listProjects(): ProjectItem[] {
+    const map = new Map<string, ProjectItem>();
+    for (const { view: v } of sessions.values()) {
+      const it = map.get(v.projectDir!) ?? { dir: v.projectDir!, name: v.project, sessions: 0, running: 0, pending: 0 };
+      it.sessions++;
+      if (v.status === 'running') it.running++;
+      if (v.status === 'pending') it.pending++;
+      map.set(v.projectDir!, it);
+    }
+    return [...map.values()];
+  },
+  getSession: id => sessions.get(id)?.view ?? null,
+  // 演示里的游标就是条目下标
+  history(id, q) {
+    const s = get(id);
+    const n = s.items.length;
+    if (q.after != null) return { items: s.items.slice(q.after), startCursor: q.after, endCursor: n, queued: s.queued, notices: [], session: s.view };
+    const end = q.before ?? n;
+    const start = Math.max(0, end - PAGE);
+    // 演示：s-long 首屏带一条「重启中断」提示，用来检查页面会把 notices 显示成灰字
+    const notices = q.before == null && id === 's-long' ? ['⚠️ daemon 重启，上一轮已中断，可重发消息'] : [];
+    return { items: s.items.slice(start, end), startCursor: start, endCursor: end, queued: s.queued, notices, session: s.view };
+  },
+  async sendMessage(id, text) {
+    const s = get(id);
+    if (s.view.pending) { backend.answerPermission(s.view.pending.requestId, { decision: 'deny', message: text }); return { status: 'answered' }; }
+    if (s.view.status === 'running') {
+      s.queued.push(text); s.view.queued = s.queued.length;
+      const desk = s.view.driver === 'desktop';
+      emit({ type: 'notice', sessionId: id, text: desk ? '🖥️ 这个会话正在电脑上运行，已排队，等它跑完自动投递' : '⏳ 会话忙碌中，已排队' });
+      touch(id);
+      return { status: 'queued', reason: desk ? 'desktop-busy' : 'busy' };
+    }
+    s.items.push(u(text));
+    touch(id, 'activity');
+    reply(id, `收到：${text}（演示回复）`);
+    return { status: 'started' };
+  },
+  async newSession(projectDir, text) {
+    if (!path.isAbsolute(projectDir)) throw new BadRequestError('项目目录必须是绝对路径');
+    // 和真实 daemon 一样，目录不存在就拒绝；演示里目录都是假的，约定名字以 -deleted 结尾的算不存在
+    if (projectDir.endsWith('-deleted')) throw new BadRequestError('项目目录不存在');
+    const id = `s-new-${sessions.size}`;
+    add(id, text.split('\n')[0].slice(0, 30), projectDir, 0, [u(text)]);
+    reply(id, '新会话已经开始（演示回复）');
+    return { sessionId: id };
+  },
+  stop(id) {
+    const s = get(id);
+    if (s.view.status !== 'running' || s.view.driver === 'desktop') return '这个会话没有可以远程停止的轮次';
+    s.view.status = 'idle'; s.view.driver = null;
+    touch(id);
+    return '🛑 已请求终止当前轮次';
+  },
+  answerPermission(requestId, answer) {
+    const s = [...sessions.values()].find(x => x.view.pending?.requestId === requestId);
+    if (!s) return false;
+    s.view.pending = null;
+    emit({ type: 'permission', sessionId: s.view.id, requestId, state: 'resolved' });
+    const said = 'choice' in answer ? `已选择「${answer.choice}」` : answer.decision === 'allow' ? '已允许' : `已拒绝${answer.message ? `：${answer.message}` : ''}`;
+    reply(s.view.id, `${said}，按你的决定继续（演示回复）`);
+    return true;
+  },
+  subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+  setPageVisible(visible) { console.log(`页面在前台：${visible}`); },
+  onDeviceLogin(ua) { console.log(`新设备登录：${ua}`); },
+};
+
+// 库文件位置固定：演示服务重启后登录态还在（会话数据是内存里的，重启即重置）
+const auth = new WebAuth(new Registry(path.join(os.tmpdir(), 'bridge-web-demo.sqlite')));
+const server = new WebServer({
+  backend, auth, publicUrl: '', staticDir: path.join(root, 'web'), vendor: vendorFiles(root), log: s => console.log(s),
+});
+await server.listen(PORT);
+console.log('演示服务已启动（假数据）。登录链接（每个只能用一次，5 分钟内有效）：');
+for (let i = 0; i < 3; i++) console.log(`  http://127.0.0.1:${PORT}/#/login?t=${auth.issueLoginToken()}`);
