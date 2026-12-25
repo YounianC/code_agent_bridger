@@ -24,6 +24,8 @@ export interface ClaudeProc {
 export interface DesktopOps {
   /** 该会话当前存活的 claude 进程（不含已退出的残留登记） */
   findProcs(sessionId: string): ClaudeProc[];
+  /** 所有存活的 claude 进程（一次扫描；列表页批量判断状态用） */
+  allProcs(): ClaudeProc[];
   /** 发 SIGTERM；返回是否发出 */
   kill(pid: number): boolean;
   isAlive(pid: number): boolean;
@@ -106,23 +108,27 @@ export function realDesktopOps(opts: { sessionsDir?: string; desktopSessionsDir?
     } catch { return false; }
   };
 
+  // 读 ~/.claude/sessions 下的进程登记；only 给了就只看那个会话
+  const readProcs = (only?: string): ClaudeProc[] => {
+    let files: string[] = [];
+    try { files = fs.readdirSync(sessionsDir).filter(f => /^\d+\.json$/.test(f)); } catch { return []; }
+    const out: ClaudeProc[] = [];
+    for (const f of files) {
+      try {
+        const j = JSON.parse(fs.readFileSync(path.join(sessionsDir, f), 'utf8'));
+        if (typeof j?.sessionId !== 'string' || (only && j.sessionId !== only)) continue;
+        const pid = Number(j.pid ?? f.slice(0, -5));
+        if (!Number.isInteger(pid) || !isAlive(pid)) continue;
+        out.push({ pid, sessionId: j.sessionId, status: j.status, entrypoint: j.entrypoint });
+      } catch { /* 写入中/损坏的登记跳过 */ }
+    }
+    return out;
+  };
+
   return {
     isAlive,
-    findProcs(sessionId) {
-      let files: string[] = [];
-      try { files = fs.readdirSync(sessionsDir).filter(f => /^\d+\.json$/.test(f)); } catch { return []; }
-      const out: ClaudeProc[] = [];
-      for (const f of files) {
-        try {
-          const j = JSON.parse(fs.readFileSync(path.join(sessionsDir, f), 'utf8'));
-          if (j?.sessionId !== sessionId) continue;
-          const pid = Number(j.pid ?? f.slice(0, -5));
-          if (!Number.isInteger(pid) || !isAlive(pid)) continue;
-          out.push({ pid, sessionId, status: j.status, entrypoint: j.entrypoint });
-        } catch { /* 写入中/损坏的登记跳过 */ }
-      }
-      return out;
-    },
+    findProcs: sessionId => readProcs(sessionId),
+    allProcs: () => readProcs(),
     kill(pid) {
       if (!isClaude(pid)) return false;
       try { process.kill(pid, 'SIGTERM'); return true; } catch { return false; }
@@ -174,6 +180,7 @@ export function lastUserEntrypoint(transcriptPath: string, chunk = 1 << 20): str
 }
 
 export const noopDesktopOps: DesktopOps = {
+  allProcs: () => [],
   findProcs: () => [], kill: () => false, isAlive: () => false,
   desktopTitle: () => null, lastUserEntrypoint: () => null,
   desktopIndex: () => new Map(), pinnedSessionIds: () => [],

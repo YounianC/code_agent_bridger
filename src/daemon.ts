@@ -17,19 +17,21 @@ import {
   extractCwd, firstLineKey, readIncremental, readTailTurns,
 } from './transcript.js';
 import { findImagePaths } from './images.js';
+import { readHistory } from './history.js';
 import { ProgressCard, describeTool } from './progress.js';
 import { runResume, type RunHandle } from './runner.js';
 import { startWatcher } from './watcher.js';
 import { claudeTitleFn, type TitleFn } from './title.js';
 import {
-  DESKTOP_ENTRYPOINT, prepareForHeadless, realDesktopOps, suppressRespawn, type DesktopOps,
+  DESKTOP_ENTRYPOINT, prepareForHeadless, realDesktopOps, suppressRespawn, type ClaudeProc, type DesktopOps,
 } from './desktop.js';
 import {
   PLACEHOLDER_TITLE, RECENT_MAX, SessionCatalog, isBadTitle, isSyntheticText, oneLine, type TranscriptFile,
 } from './catalog.js';
 import type { HookEvent, MessageOrigin, PermissionDecision, SessionRow } from './types.js';
 import {
-  BadRequestError, NotFoundError, type PendingView, type PermissionAnswer, type SendResult, type WebEvent,
+  BadRequestError, NotFoundError, type Driver, type HistoryResponse, type PendingView, type PermissionAnswer,
+  type ProjectItem, type SendResult, type SessionGroups, type SessionStatus, type SessionView, type WebBackend, type WebEvent,
 } from './web/backend.js';
 
 const PERMISSION_TIMEOUT_MS = 1_800_000;
@@ -1176,6 +1178,114 @@ export class BridgeDaemon {
     }
     this.resolvePermission(requestId, decision, { label: 'web answered card', card: resolvedCard({ title, ok }) });
     return true;
+  }
+
+  // 一个会话在网页上的样子。procs 给了就用它（列表页一次扫描），否则单独查这个会话
+  private viewOf(id: string, f?: TranscriptFile, procs?: Map<string, ClaudeProc[]>): SessionView | null {
+    const row = this.reg.getSession(id);
+    const tp = f?.transcriptPath ?? row?.transcriptPath;
+    if (!tp) return null;
+    let file = f;
+    if (!file) {
+      let mtimeMs = row!.lastActivityAt;
+      try { mtimeMs = fs.statSync(tp).mtimeMs; } catch { /* 新会话还没有转录 */ }
+      file = { sessionId: id, transcriptPath: tp, mtimeMs };
+    }
+    const { title, proj } = this.catalog.labelParts(id, row, file);
+    const pending = this.pendingOf(id);
+    const ps = procs ? procs.get(id) ?? [] : this.desktop.findProcs(id);
+    const bridgeRunning = this.handles.has(id) || row?.state === 'bridge-running';
+    const deskRunning = ps.some(p => p.status && p.status !== 'idle');
+    const status: SessionStatus = pending ? 'pending' : bridgeRunning || deskRunning ? 'running' : ps.length ? 'open' : 'idle';
+    const driver: Driver | null = bridgeRunning ? this.turnOrigin.get(id) ?? 'feishu' : deskRunning ? 'desktop' : null;
+    return {
+      id, title: oneLine(title, 60), project: proj, projectDir: this.catalog.projectDirOf(file, row),
+      status, driver, preview: this.catalog.preview(file), lastAt: this.catalog.lastTalkAt(file),
+      queued: this.reg.queueLength(id), pending,
+    };
+  }
+
+  // 四组，同一个会话只出现在优先级最高的一组；项目筛选只作用于「置顶」和「最近」
+  webListSessions(project?: string): SessionGroups {
+    const files = this.catalog.scan();
+    const byId = new Map(files.map(f => [f.sessionId, f]));
+    const procs = new Map<string, ClaudeProc[]>();
+    for (const p of this.desktop.allProcs()) procs.set(p.sessionId, [...(procs.get(p.sessionId) ?? []), p]);
+    const seen = new Set<string>();
+    const take = (ids: string[], filtered: boolean): SessionView[] => {
+      const out: SessionView[] = [];
+      for (const id of ids) {
+        if (seen.has(id)) continue;
+        const v = this.viewOf(id, byId.get(id), procs);
+        if (!v || (filtered && project && v.projectDir !== project)) continue;
+        seen.add(id);
+        out.push(v);
+      }
+      return out;
+    };
+    const attention = take([...new Set([...this.pendingPerms.values()].map(p => p.sessionId))], false);
+    const running = take([...new Set([
+      ...this.handles.keys(),
+      ...this.reg.listSessions(['bridge-running']).map(s => s.sessionId),
+      ...[...procs].filter(([, ps]) => ps.some(p => p.status && p.status !== 'idle')).map(([id]) => id),
+    ])], false);
+    const pinned = take(this.desktop.pinnedSessionIds(), true);
+    // 没有任何真实对话的空白会话不列出；按最后一次对话时间排序
+    const recent = take(files.slice(0, RECENT_MAX).filter(f => this.catalog.titleOf(f) != null)
+      .sort((a, b) => this.catalog.lastTalkAt(b) - this.catalog.lastTalkAt(a)).map(f => f.sessionId), true);
+    return { attention, running, pinned, recent };
+  }
+
+  webListProjects(): ProjectItem[] {
+    const g = this.webListSessions();
+    const map = new Map<string, ProjectItem>();
+    for (const v of [...g.attention, ...g.running, ...g.pinned, ...g.recent]) {
+      if (!v.projectDir) continue;
+      const it = map.get(v.projectDir)
+        ?? { dir: v.projectDir, name: path.basename(v.projectDir) || v.projectDir, sessions: 0, running: 0, pending: 0 };
+      it.sessions++;
+      if (v.status === 'running') it.running++;
+      if (v.status === 'pending') it.pending++;
+      map.set(v.projectDir, it);
+    }
+    return [...map.values()];
+  }
+
+  webGetSession(sessionId: string): SessionView | null {
+    return this.ensureRegistered(sessionId) ? this.viewOf(sessionId) : null;
+  }
+
+  webHistory(sessionId: string, q: { before?: number; after?: number }): HistoryResponse {
+    if (!this.ensureRegistered(sessionId)) throw new NotFoundError('会话不存在');
+    const row = this.reg.getSession(sessionId)!;
+    // 系统提示只跟首屏走：增量和往前翻页不重复带
+    const notice = q.before == null && q.after == null ? this.interruptedNotice(sessionId) : null;
+    return {
+      ...readHistory(row.transcriptPath, q), queued: this.reg.queuedTexts(sessionId),
+      notices: notice ? [notice] : [], session: this.viewOf(sessionId)!,
+    };
+  }
+
+  // 有设备登录了手机网页：在飞书里告诉 owner，不是本人操作能及时发现
+  onDeviceLogin(userAgent: string): void {
+    if (!this.cfg.ownerOpenId) return;
+    this.text(`📱 新设备已登录手机网页：${oneLine(userAgent, 80)}\n不是你本人操作？在网页「设置」里注销全部设备。`);
+  }
+
+  webBackend(): WebBackend {
+    return {
+      listSessions: project => this.webListSessions(project),
+      listProjects: () => this.webListProjects(),
+      getSession: id => this.webGetSession(id),
+      history: (id, q) => this.webHistory(id, q),
+      sendMessage: (id, text) => this.webSend(id, text),
+      newSession: (dir, text) => this.webNewSession(dir, text),
+      stop: id => this.webStop(id),
+      answerPermission: (requestId, answer) => this.webAnswer(requestId, answer),
+      subscribe: listener => this.subscribe(listener),
+      setPageVisible: visible => this.setPageVisible(visible),
+      onDeviceLogin: ua => this.onDeviceLogin(ua),
+    };
   }
 
   // ---- 发送 ----

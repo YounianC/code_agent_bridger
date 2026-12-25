@@ -552,6 +552,7 @@ function desktopOps(status: 'idle' | 'busy', lastEntry: string | null = 'claude-
   const ops: DesktopOps & { killed: number[]; status: string } = {
     killed, status,
     findProcs: () => [...alive].map(pid => ({ pid, sessionId: 's1', status: ops.status, entrypoint: 'claude-desktop' })),
+    allProcs: () => [...alive].map(pid => ({ pid, sessionId: 's1', status: ops.status, entrypoint: 'claude-desktop' })),
     kill: pid => { killed.push(pid); alive.delete(pid); return true; },
     isAlive: pid => alive.has(pid),
     desktopTitle: () => '暗号测试',
@@ -1233,4 +1234,65 @@ test('a typed reply to AskUserQuestion without options is still a direct answer,
   expect(daemon.pendingOf('s1')!.kind).toBe('permission'); // 网页按通用审批展示
   await msg('叫 bridge');
   expect((await pending).message).toContain('直接回复：「叫 bridge」');
+});
+
+test('web session list: one group per session by priority; the project filter only narrows pinned and recent', async () => {
+  const a = transcript('a1', [userLine('任务A', { cwd: '/w/alpha' }), asstLine('A 完成')], '-w-alpha');
+  const b = transcript('b1', [userLine('任务B', { cwd: '/w/beta' }), asstLine('B 完成')], '-w-beta');
+  const c = transcript('c1', [userLine('任务C', { cwd: '/w/beta' }), asstLine('C 完成')], '-w-beta');
+  await startSession('a1', a, '/w/alpha');
+  await startSession('b1', b, '/w/beta');
+  await startSession('c1', c, '/w/beta');
+  await daemon.webSend('a1', '继续'); // a1 运行中（网页驱动）
+  void daemon.handlePermissionRequest({ sessionId: 'b1', toolName: 'Bash', input: { command: 'ls' } });
+  await tick();
+
+  const filtered = daemon.webListSessions('/w/alpha');
+  expect(filtered.attention.map(s => s.id)).toEqual(['b1']); // 不受筛选影响
+  expect(filtered.attention[0]).toMatchObject({ status: 'pending', pending: { kind: 'permission', preview: 'ls' } });
+  expect(filtered.running.map(s => s.id)).toEqual(['a1']);
+  expect(filtered.running[0]).toMatchObject({ status: 'running', driver: 'web', project: 'alpha', projectDir: '/w/alpha', title: '任务A' });
+  expect(filtered.recent).toEqual([]); // c1 属于 beta 被筛掉；a1 已在「运行中」
+
+  const all = daemon.webListSessions();
+  expect(all.recent.map(s => s.id)).toEqual(['c1']);
+  expect(all.recent[0]).toMatchObject({ status: 'idle', driver: null, preview: 'C 完成', queued: 0, pending: null });
+  expect(daemon.webListProjects()).toEqual(expect.arrayContaining([
+    { dir: '/w/alpha', name: 'alpha', sessions: 1, running: 1, pending: 0 },
+    { dir: '/w/beta', name: 'beta', sessions: 2, running: 0, pending: 1 },
+  ]));
+});
+
+test('web history returns transcript items plus queued messages; unknown sessions are not found', async () => {
+  const tp = transcript('s1', [userLine('修复登录 bug'), asstLine('改了 auth.ts')]);
+  await startSession('s1', tp, '/p/app');
+  await daemon.webSend('s1', '第一条'); // 开始运行
+  await daemon.webSend('s1', '第二条'); // 排队
+  const h = daemon.webHistory('s1', {});
+  expect(h.items.map(i => i.kind)).toEqual(['user', 'assistant']);
+  expect(h.queued).toEqual(['第二条']);
+  expect(h.session).toMatchObject({ id: 's1', status: 'running', queued: 1 });
+  expect(daemon.webHistory('s1', { after: h.endCursor }).items).toEqual([]);
+  expect(() => daemon.webHistory('nope', {})).toThrow();
+  expect(daemon.webGetSession('nope')).toBeNull();
+});
+
+test('web history carries the restart notice on the first page only', async () => {
+  const tp = transcript('s1', [userLine('a'), asstLine('b')]);
+  await startSession('s1', tp, '/p/app');
+  expect(daemon.webHistory('s1', {}).notices).toEqual([]);
+  reg.updateSession('s1', { state: 'bridge-running' });
+  await daemon.recover();
+  const h = daemon.webHistory('s1', {});
+  expect(h.notices).toEqual(['⚠️ daemon 重启，上一轮已中断，可重发消息']);
+  expect(daemon.webHistory('s1', { after: h.endCursor }).notices).toEqual([]);
+});
+
+test('a new device login is announced in Feishu; webBackend exposes the web operations', async () => {
+  daemon.onDeviceLogin('Mozilla/5.0 (iPhone)');
+  await tick();
+  expect(feishu.dump()).toContain('新设备已登录');
+  const b = daemon.webBackend();
+  expect(b.listSessions().recent).toEqual([]);
+  expect(b.stop('nope')).toContain('没有');
 });

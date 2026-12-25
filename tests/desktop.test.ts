@@ -30,6 +30,7 @@ function fakeOps(procs: ReturnType<typeof desk>[]): DesktopOps & { killed: numbe
   return {
     killed,
     findProcs: () => procs.filter(p => alive.has(p.pid)),
+    allProcs: () => procs.filter(p => alive.has(p.pid)),
     kill: pid => { killed.push(pid); alive.delete(pid); return true; },
     isAlive: pid => alive.has(pid),
     desktopTitle: () => 'T', lastUserEntrypoint: () => null,
@@ -108,4 +109,15 @@ test('lastUserEntrypoint skips tool results and meta entries', () => {
   fs.appendFileSync(p, JSON.stringify({ type: 'user', entrypoint: 'sdk-cli', message: { content: '飞书来的' } }) + '\n');
   expect(lastUserEntrypoint(p)).toBe('sdk-cli');
   expect(lastUserEntrypoint('/nonexistent')).toBeNull();
+});
+
+test('allProcs lists every live claude process in one scan', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-procs-'));
+  fs.writeFileSync(path.join(dir, `${process.pid}.json`),
+    JSON.stringify({ pid: process.pid, sessionId: 'sa', status: 'busy', entrypoint: 'claude-desktop' }));
+  fs.writeFileSync(path.join(dir, '999999.json'), JSON.stringify({ pid: 999999, sessionId: 'sb', status: 'idle' }));
+  const ops = realDesktopOps({ sessionsDir: dir, desktopSessionsDir: path.join(dir, 'none'), desktopConfig: path.join(dir, 'none.json') });
+  expect(ops.allProcs()).toEqual([{ pid: process.pid, sessionId: 'sa', status: 'busy', entrypoint: 'claude-desktop' }]);
+  expect(ops.findProcs('sa').length).toBe(1);
+  expect(ops.findProcs('sb')).toEqual([]); // 进程已不在
 });
