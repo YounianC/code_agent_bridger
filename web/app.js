@@ -50,15 +50,24 @@ function redraw(el, data, build) {
 }
 
 // 图标用内联 SVG：⌕、⚙ 这类字符在不同手机字体里大小不一，还可能变成 emoji
+const iconBox = (x, y) => `M${x + 2} ${y}h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-3a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2Z`;
 const ICONS = {
-  search: ['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Z', 'm16 16 4.5 4.5'],
-  settings: ['M4 7h9M19 7h1M4 17h1M11 17h9', 'M16 4.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Z', 'M8 14.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Z'],
+  search: ['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Z', 'M20 20l-3.5-3.5'],
+  settings: ['M4 7h10M18 7h2M4 17h2M10 17h10', 'M16 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z', 'M8 15a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z'],
+  down: ['M6 9l6 6 6-6'],
+  right: ['M9 6l6 6-6 6'],
+  back: ['M15 5l-7 7 7 7'],
+  plus: ['M12 5v14M5 12h14'],
+  check: ['M5 12.5l4.5 4.5L19 7.5'],
+  send: ['M12 19V5M5.5 11.5L12 5l6.5 6.5'],
+  phone: ['M9.5 3h5A2.5 2.5 0 0 1 17 5.5v13a2.5 2.5 0 0 1-2.5 2.5h-5A2.5 2.5 0 0 1 7 18.5v-13A2.5 2.5 0 0 1 9.5 3Z', 'M11 17.5h2'],
+  grid: [iconBox(4, 4), iconBox(13, 4), iconBox(4, 13), iconBox(13, 13)],
 };
-function icon(name) {
+function icon(name, size = '') {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('class', 'icon');
+  svg.setAttribute('class', `icon ${size}`.trim());
   svg.setAttribute('aria-hidden', 'true');
   for (const d of ICONS[name]) {
     const path = document.createElementNS(ns, 'path');
@@ -124,12 +133,30 @@ function statusText(s) {
   return s.status === 'open' ? '电脑上已打开' : '';
 }
 
-function openSheet(title, body) {
+// 项目头像：名字里前两个词的首字母（只有一个词就取前两个字），颜色按目录固定，同一个项目到哪儿都是同一个颜色
+function initials(name) {
+  const words = name.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const first = w => [...w][0];
+  return (words.length > 1 ? first(words[0]) + first(words[1]) : [...(words[0] || '?')].slice(0, 2).join('')).toUpperCase();
+}
+// 已知的项目按目录排序后轮流分颜色，相邻的项目不撞色；列表还没到的时候先按目录算一个
+function avatar(name, dir) {
+  let n = allProjects().map(p => p.dir).sort().indexOf(dir);
+  if (n < 0) { n = 0; for (const ch of dir || name) n = (n * 31 + ch.codePointAt(0)) % 9973; }
+  return h('span', { class: `avatar c${n % 6}`, 'aria-hidden': 'true' }, initials(name));
+}
+const chip = (text, color = '') => h('span', { class: `chip ${color}`.trim() }, text);
+// 标题加一行说明，列表行、头部、弹层里的选项都是这个结构
+const twoLines = (title, sub) => h('span', { class: 'row-main' }, h('span', { class: 'row-title' }, title), h('span', { class: 'row-sub' }, sub));
+const shortDir = dir => dir.replace(/^\/(?:Users|home)\/[^/]+/, '~');
+
+function openSheet(title, body, closeLabel = '完成') {
   closeSheet();
   $sheet.append(h('div', { class: 'overlay', onclick: e => { if (e.target === e.currentTarget) closeSheet(); } },
     h('div', { class: 'sheet', role: 'dialog', 'aria-label': title },
+      h('span', { class: 'grab', 'aria-hidden': 'true' }),
       h('div', { class: 'sheet-head' }, h('h2', {}, title),
-        h('button', { class: 'icon-btn', type: 'button', 'aria-label': '关闭', onclick: closeSheet }, '✕')),
+        h('button', { class: 'btn text', type: 'button', onclick: closeSheet }, closeLabel)),
       body)));
 }
 function closeSheet() { $sheet.replaceChildren(); }
@@ -149,7 +176,7 @@ function showLogin(token, message) {
   closeSheet();
   history.replaceState(null, '', '#/login'); // 令牌不留在地址栏和历史记录里
   document.title = 'Bridge';
-  const btn = h('button', { class: 'btn primary block', onclick: async () => {
+  const btn = h('button', { class: 'btn primary big block', onclick: async () => {
     btn.disabled = true; btn.textContent = '登录中…';
     try {
       await api('/api/login', { token });
@@ -164,13 +191,19 @@ function showLogin(token, message) {
         : e.status ? `服务器出错（HTTP ${e.status}），请稍后再试` : '网络不通，请检查网络后再试');
     }
   } }, '登录此设备');
+  const fact = (k, v) => h('div', { class: 'fact' }, h('span', {}, k), h('span', {}, v));
   $app.replaceChildren(h('main', { class: 'login' },
-    h('img', { class: 'logo', src: '/icon.svg', alt: '' }),
-    h('h1', {}, 'Bridge'),
-    h('p', { class: 'muted' }, '在手机上操作电脑里的 Claude Code 会话'),
+    h('span', { class: 'logo', 'aria-hidden': 'true' }, icon('phone', 's32')),
+    h('div', { class: 'login-text' },
+      h('h1', {}, '登录这台设备'),
+      h('p', {}, '登录后，这台设备可以查看你 Mac 上的 Claude 会话，并发消息驱动它们。')),
     message && h('p', { class: 'warn' }, message),
-    token ? btn : h('p', { class: 'hint' }, '在飞书给机器人发「网页」，点卡片上的按钮登录。'),
-    token && h('p', { class: 'hint' }, '登录后 30 天内这台设备免登录。链接只能使用一次。')));
+    token && h('div', { class: 'facts' },
+      fact('连接到', location.host), fact('本设备', uaName(navigator.userAgent)), fact('登录有效期', '30 天')),
+    token
+      ? h('div', { class: 'login-go' }, btn,
+        h('p', { class: 'hint' }, '链接 5 分钟内有效，只能使用一次。', h('br'), '不是你本人操作？直接关闭这个页面。'))
+      : h('p', { class: 'hint' }, '在飞书给机器人发「网页」，用收到的链接登录。')));
 }
 
 // 登录态还有效就直接进列表，返回是否进去了
@@ -315,19 +348,20 @@ function renderList() {
   if (!$('groups')) {
     $app.replaceChildren(h('main', { class: 'page' },
       h('header', { class: 'top' },
-        h('button', { id: 'switcher', class: 'switcher', 'aria-label': '切换项目', onclick: openProjects }),
-        h('button', { class: 'icon-btn', 'aria-label': '搜索', onclick: toggleSearch }, icon('search')),
-        h('button', { class: 'icon-btn', 'aria-label': '设置', onclick: openSettings }, icon('settings'))),
-      h('p', { id: 'sub', class: 'sub' }),
-      h('input', {
+        h('button', { class: 'switcher', type: 'button', title: '切换项目', onclick: openProjects },
+          h('span', { class: 'switcher-title' }, h('span', { id: 'switcher-name', class: 'ellipsis' }), icon('down', 's18')),
+          h('span', { id: 'sub', class: 'sub' })),
+        h('button', { class: 'icon-btn', type: 'button', 'aria-label': '搜索会话', onclick: toggleSearch }, icon('search')),
+        h('button', { class: 'icon-btn', type: 'button', 'aria-label': '设置', onclick: openSettings }, icon('settings'))),
+      h('div', { id: 'search-box', class: 'searchbox', hidden: !state.searching }, icon('search', 's18'), h('input', {
         id: 'search', class: 'field', type: 'search', placeholder: '搜索标题或项目', 'aria-label': '搜索会话',
-        hidden: !state.searching, value: state.query, oninput: e => { state.query = e.target.value; renderGroups(); },
-      }),
+        value: state.query, oninput: e => { state.query = e.target.value; renderGroups(); },
+      })),
       h('div', { id: 'groups' }),
-      h('button', { class: 'fab', onclick: openNewSession }, '＋ 新会话')));
+      h('button', { class: 'fab', type: 'button', onclick: openNewSession }, icon('plus', 'bold'), '新会话')));
   }
   const proj = allProjects().find(p => p.dir === state.project);
-  $('switcher').replaceChildren(h('span', { class: 'switcher-name' }, proj ? proj.name : '全部项目'), h('span', { class: 'caret' }, '▾'));
+  $('switcher-name').textContent = proj ? proj.name : '全部项目';
   renderSub();
   renderGroups();
 }
@@ -337,46 +371,51 @@ function renderSub() {
   if (!el || !state.groups) return;
   const offline = document.body.classList.contains('offline');
   const n = state.groups.running.length;
-  el.replaceChildren(h('span', { class: 'dot ' + (offline ? 'pending' : 'running') }),
+  el.replaceChildren(h('span', { class: 'dot ' + (offline ? 'pending' : 'online') }),
     (offline ? 'Mac 连接中断' : 'Mac 在线') + (n ? ` · ${n} 个会话运行中` : ''));
 }
 
 function toggleSearch() {
   state.searching = !state.searching;
   const el = $('search');
-  el.hidden = !state.searching;
+  $('search-box').hidden = !state.searching;
   if (state.searching) { el.focus(); return; }
   state.query = ''; el.value = '';
   renderGroups();
 }
 
-function sessionRow(s) {
-  return h('a', { class: 'row', href: `#/s/${enc(s.id)}` },
-    h('span', { class: 'dot ' + s.status }),
-    h('div', { class: 'row-main' },
-      h('div', { class: 'row-title' }, s.title),
-      h('div', { class: 'row-meta' }, [s.project, statusText(s), ago(s.lastAt), s.queued ? `排队 ${s.queued}` : ''].filter(Boolean).join(' · ')),
-      s.preview && h('div', { class: 'row-preview' }, s.preview)));
+// 行尾：正在跑的标出是谁在驱动，需要处理、电脑上开着的各有标签，其余显示最近活动时间
+function rowSide(s) {
+  if (s.status === 'running') return chip(DRIVER[s.driver] || '运行中', s.driver === 'web' ? 'blue' : '');
+  if (s.status === 'pending') return chip('待处理', 'amber');
+  if (s.status === 'open') return chip('电脑已打开');
+  return h('span', { class: 'row-time' }, ago(s.lastAt));
 }
 
-// 挂起请求的操作按钮：审批是「拒绝 / 允许」，选择题是一排选项
+function sessionRow(s) {
+  const sub = [s.project, s.queued ? `排队 ${s.queued}` : '', s.preview].filter(Boolean).join(' · ');
+  return h('a', { class: 'row', href: `#/s/${enc(s.id)}` }, avatar(s.project, s.projectDir), twoLines(s.title, sub), rowSide(s));
+}
+
+// 挂起请求的操作按钮：审批是「允许 / 拒绝」，选择题是一排选项
 function pendingActions(p) {
   if (p.kind === 'choice') {
-    return h('div', { class: 'options' }, p.options.map(o => h('button', { class: 'btn option', onclick: () => answer(p.requestId, { choice: o.label }) },
+    return h('div', { class: 'options' }, p.options.map(o => h('button', { class: 'option', type: 'button', onclick: () => answer(p.requestId, { choice: o.label }) },
       h('strong', {}, o.label), o.description && h('span', {}, o.description))));
   }
   return h('div', { class: 'actions' },
-    h('button', { class: 'btn', onclick: () => answer(p.requestId, { decision: 'deny' }) }, '拒绝'),
-    h('button', { class: 'btn primary', onclick: () => answer(p.requestId, { decision: 'allow' }) }, '允许'));
+    h('button', { class: 'btn dark', type: 'button', onclick: () => answer(p.requestId, { decision: 'allow' }) }, '允许'),
+    h('button', { class: 'btn light', type: 'button', onclick: () => answer(p.requestId, { decision: 'deny' }) }, '拒绝'));
 }
 
 function attentionCard(s) {
   const p = s.pending;
   return h('div', { class: 'attn' },
     h('a', { class: 'attn-head', href: `#/s/${enc(s.id)}` },
-      h('div', { class: 'row-title' }, s.title),
-      h('div', { class: 'row-meta' }, [s.project, p.kind === 'choice' ? '等你选择' : `请求执行 ${p.toolName}`].filter(Boolean).join(' · '))),
-    h('pre', { class: 'attn-body' }, p.preview),
+      avatar(s.project, s.projectDir),
+      twoLines(s.title, [s.project, p.kind === 'choice' ? '等你选择' : `请求执行 ${p.toolName}`].filter(Boolean).join(' · ')),
+      h('span', { class: 'row-time' }, ago(s.lastAt))),
+    h('pre', { class: 'cmd' }, p.preview),
     pendingActions(p));
 }
 
@@ -384,13 +423,14 @@ function renderGroups() {
   const g = state.groups;
   const q = state.query.trim().toLowerCase();
   const pick = list => (q ? list.filter(s => s.title.toLowerCase().includes(q) || s.project.toLowerCase().includes(q)) : list);
-  const section = (title, list, body) => list.length > 0 && h('section', { class: 'group' },
-    h('h2', {}, title, h('span', { class: 'count' }, String(list.length))), body(list));
+  // 只有「需要你处理」带数量：那是要动手的，其余几组数一数没有意义
+  const section = (title, list, body, attention) => list.length > 0 && h('section', { class: attention ? 'group attention' : 'group' },
+    h('h2', {}, title, attention && h('span', { class: 'badge' }, String(list.length))), body(list));
   const card = list => h('div', { class: 'card' }, list.map(sessionRow));
   // 分钟数也算进去：「几分钟前」这类文字要跟着走
   redraw($('groups'), [g, q, state.project, Math.floor(Date.now() / 60000)], () => {
     const parts = [
-      section('需要你处理', pick(g.attention), list => list.map(attentionCard)),
+      section('需要你处理', pick(g.attention), list => list.map(attentionCard), true),
       section('运行中', pick(g.running), card),
       section('置顶', pick(g.pinned), card),
       section('最近', pick(g.recent), card),
@@ -534,23 +574,24 @@ function itemNode(it) {
   if (it.kind === 'user') return userNode(it.text);
   if (it.kind === 'assistant') return h('div', { class: 'msg assistant' }, mdNode(it.text), imageNodes(it));
   return h('details', { class: 'tools' },
-    h('summary', {}, `已完成 ${it.steps.length} 步 · ${it.steps[it.steps.length - 1]}`),
+    h('summary', {}, icon('check', 's16 bold'), h('span', {}, `已完成 ${it.steps.length} 步 · ${it.steps[it.steps.length - 1]}`), icon('right', 's14')),
     h('ul', {}, it.steps.map(s => h('li', {}, s))));
 }
 
 function renderChat() {
   const c = state.chat;
-  const ta = h('textarea', { rows: '1', placeholder: '发消息…', 'aria-label': '消息', oninput: () => {
+  const ta = h('textarea', { id: 'msg-input', rows: '1', placeholder: '发消息…', 'aria-label': '消息', oninput: () => {
     ta.style.height = 'auto';
     ta.style.height = Math.min(ta.scrollHeight, 140) + 'px';
   } });
   $app.replaceChildren(h('main', { class: 'chat' },
-    h('header', { class: 'chat-top' },
-      h('a', { class: 'icon-btn', href: '#/', 'aria-label': '返回会话列表' }, '‹'),
-      h('div', { id: 'chat-head', class: 'chat-head' }),
-      h('button', { id: 'stop', class: 'btn small danger', type: 'button', hidden: true, onclick: stopTurn }, '停止')),
+    h('div', { class: 'chat-bar' },
+      h('header', { class: 'chat-top' },
+        h('a', { class: 'icon-btn plain', href: '#/', 'aria-label': '返回会话列表' }, icon('back', 's22 bold')),
+        h('div', { id: 'chat-head', class: 'chat-head' }),
+        h('button', { id: 'stop', class: 'stop', type: 'button', hidden: true, onclick: stopTurn }, '停止')),
+      h('nav', { id: 'strip', class: 'strip', 'aria-label': '快速切换会话' })),
     h('p', { id: 'desk-note', class: 'banner', hidden: true }, '这个会话正在电脑上运行：现在发的消息会排队，电脑上跑完后自动发送'),
-    h('nav', { id: 'strip', class: 'strip', 'aria-label': '其他会话' }),
     h('div', { id: 'msgs', class: 'msgs', onscroll: onMsgsScroll }, h('div', { id: 'older' }), h('div', { id: 'items' }), h('div', { id: 'tail' })),
     h('button', { id: 'fresh', class: 'fresh', type: 'button', hidden: true, onclick: scrollBottom }, '有新消息 ↓'),
     h('form', { class: 'composer', onsubmit: e => {
@@ -559,7 +600,7 @@ function renderChat() {
       if (!text) return;
       ta.value = ''; ta.style.height = 'auto';
       sendText(text);
-    } }, ta, h('button', { class: 'btn primary send', type: 'submit' }, '发送'))));
+    } }, ta, h('button', { class: 'send', type: 'submit', 'aria-label': '发送' }, icon('send', 'bold')))));
   $('items').append(...c.items.map(itemNode));
   renderHead(); renderStrip(); renderOlder(); renderTail();
   scrollBottom();
@@ -572,28 +613,33 @@ function renderChat() {
 function renderHead() {
   const s = state.chat.session;
   $('chat-head').replaceChildren(
-    h('div', { class: 'row-title' }, s.title),
-    h('div', { class: 'row-meta' }, h('span', { class: 'dot ' + s.status }), [s.project, statusText(s)].filter(Boolean).join(' · ')));
+    h('h1', { class: 'chat-title' }, s.title),
+    h('div', { class: 'chat-sub' }, h('span', { class: 'dot ' + s.status }), h('span', {}, [s.project, statusText(s)].filter(Boolean).join(' · '))));
   $('stop').hidden = !(s.driver === 'web' || s.driver === 'feishu'); // 电脑上跑的轮次不能远程停
   $('desk-note').hidden = s.driver !== 'desktop';
   document.title = `${s.title} · Bridge`;
 }
 
-// 快捷切换条：别的会话里需要处理的、正在跑的，点一下就切过去
+// 快捷切换条：当前会话排第一个，后面是别的会话里需要处理的、正在跑的，点一下就切过去。没有别的就不显示
 function renderStrip() {
   const el = $('strip');
   const g = state.groups;
   if (!el || !g) return;
-  const others = [...g.attention, ...g.running].filter(s => s.id !== state.chat.id);
+  const seen = new Set([state.chat.id]);
+  const others = [...g.attention, ...g.running].filter(s => !seen.has(s.id) && seen.add(s.id));
+  const cur = state.chat.session;
+  const body = s => [h('span', { class: 'dot ' + s.status }), h('span', {}, s.title)];
   el.hidden = others.length === 0;
-  el.replaceChildren(...others.map(s => h('a', { class: 'pill ' + s.status, href: `#/s/${enc(s.id)}` },
-    h('span', { class: 'dot ' + s.status }), s.title)));
+  el.replaceChildren(...[
+    cur && h('span', { class: 'pill current', 'aria-current': 'page' }, body(cur)),
+    ...others.map(s => h('a', { class: 'pill', href: `#/s/${enc(s.id)}` }, body(s))),
+  ].filter(Boolean));
 }
 
 function renderOlder() {
   const c = state.chat;
   $('older').replaceChildren(...(c.startCursor > 0
-    ? [h('button', { class: 'btn ghost block', onclick: loadOlder }, '加载更早的消息')] : []));
+    ? [h('button', { class: 'btn text block', type: 'button', onclick: loadOlder }, '加载更早的消息')] : []));
 }
 
 async function loadOlder() {
@@ -626,9 +672,11 @@ function onMsgsScroll() {
 }
 
 function pendingCard(p) {
-  return h('div', { class: 'attn in-chat' },
-    h('div', { class: 'row-title' }, p.kind === 'choice' ? '需要你选择' : `请求执行 ${p.toolName}`),
-    h('pre', { class: 'attn-body' }, p.preview),
+  const choice = p.kind === 'choice';
+  return h('div', { class: 'ask' },
+    h('div', { class: 'ask-head' }, chip(choice ? '等你选择' : '等你确认', 'amber'),
+      h('span', { class: 'ellipsis' }, choice ? '需要你选择' : `请求执行 ${p.toolName}`)),
+    h('pre', { class: 'cmd' }, p.preview),
     pendingActions(p),
     h('p', { class: 'hint' }, p.kind === 'choice' ? '也可以直接在下面输入你的回答' : '在下面输入文字 = 拒绝并补充说明'));
 }
@@ -651,10 +699,11 @@ function renderTail() {
     ...msgs.filter(m => m.state === 'sending').map(m => [m.text, '发送中']),
   ];
   const failed = msgs.filter(m => m.state === 'failed');
+  $('msg-input').placeholder = s.pending ? '发消息，或直接回答上面的请求' : '发消息…';
   redraw($('tail'), [waiting, failed.map(m => m.id), s.pending, s.status, s.driver], () => [
-    ...waiting.map(([t, tag]) => h('div', { class: 'msg user waiting' }, h('div', { class: 'bubble' }, t), h('span', { class: 'tag' }, tag))),
+    ...waiting.map(([t, tag]) => h('div', { class: 'msg user waiting' }, h('div', { class: 'bubble' }, t), h('span', { class: 'msg-tag' }, tag))),
     ...failed.map(m => h('button', { class: 'msg user failed', type: 'button', onclick: () => deliver(c.id, m) },
-      h('div', { class: 'bubble' }, m.text), h('span', { class: 'tag' }, '发送失败，点一下重试'))),
+      h('div', { class: 'bubble' }, m.text), h('span', { class: 'msg-tag' }, '发送失败，点一下重试'))),
     s.pending && pendingCard(s.pending),
     s.status === 'running' && h('div', { class: 'working' },
       h('span', { class: 'spinner' }), s.driver === 'desktop' ? '电脑上正在运行…' : '正在运行…'),
@@ -773,35 +822,46 @@ async function stopTurn() {
 // ---- 弹层：切换项目、新会话、设置 ----
 
 function openProjects() {
-  const sub = p => (p.sessions
-    ? [`${p.sessions} 个会话`, p.running ? `${p.running} 个运行中` : '', p.pending ? `${p.pending} 个待处理` : ''].filter(Boolean).join(' · ')
-    : '还没有会话');
-  const item = (dir, name, meta) => h('button', { class: 'pick' + (state.project === dir ? ' on' : ''), onclick: () => setProject(dir) },
-    h('div', { class: 'row-title' }, name), h('div', { class: 'row-meta' }, meta));
+  const sub = p => `${shortDir(p.dir)} · ${p.sessions ? `${p.sessions} 个会话` : '还没有会话'}`;
+  const side = p => (p.pending ? chip(`待处理 ${p.pending}`, 'amber') : p.running ? chip(`运行中 ${p.running}`, 'blue') : null);
+  const item = (dir, lead, name, meta, tail) => {
+    const on = state.project === dir;
+    return h('button', { class: on ? 'pick on' : 'pick', type: 'button', 'aria-pressed': String(on), onclick: () => setProject(dir) },
+      lead, twoLines(name, meta), tail, on && icon('check'));
+  };
   const list = h('div', { class: 'picks' });
-  const draw = q => list.replaceChildren(...[
-    !q && item('', '全部项目', '不筛选'),
-    ...allProjects().filter(p => !q || p.name.toLowerCase().includes(q) || p.dir.toLowerCase().includes(q)).map(p => item(p.dir, p.name, sub(p))),
-  ].filter(Boolean));
+  const draw = q => {
+    const all = allProjects();
+    const total = all.reduce((n, p) => n + p.sessions, 0);
+    list.replaceChildren(...[
+      !q && item('', h('span', { class: 'avatar white', 'aria-hidden': 'true' }, icon('grid')), '全部项目', `${total} 个会话`),
+      ...all.filter(p => !q || p.name.toLowerCase().includes(q) || p.dir.toLowerCase().includes(q))
+        .map(p => item(p.dir, avatar(p.name, p.dir), p.name, sub(p), side(p))),
+    ].filter(Boolean));
+  };
   draw('');
   const dirInput = h('input', {
     class: 'field', placeholder: '/绝对路径/到/项目目录', 'aria-label': '项目目录',
     autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
   });
-  openSheet('切换项目', h('div', {},
-    h('input', { class: 'field', type: 'search', placeholder: '搜索项目', 'aria-label': '搜索项目', oninput: e => draw(e.target.value.trim().toLowerCase()) }),
-    list,
-    h('label', {}, '输入路径，添加其他项目'),
-    h('form', { class: 'add', onsubmit: e => {
-      e.preventDefault();
-      const dir = dirInput.value.trim().replace(/\/+$/, '');
-      if (!dir.startsWith('/')) { toast('请输入绝对路径'); return; }
-      if (!state.extraDirs.includes(dir)) {
-        state.extraDirs.push(dir);
-        localStorage.setItem('bridge.dirs', JSON.stringify(state.extraDirs));
-      }
-      setProject(dir);
-    } }, dirInput, h('button', { class: 'btn', type: 'submit' }, '添加'))));
+  const addForm = h('form', { class: 'add', hidden: true, onsubmit: e => {
+    e.preventDefault();
+    const dir = dirInput.value.trim().replace(/\/+$/, '');
+    if (!dir.startsWith('/')) { toast('请输入绝对路径'); return; }
+    if (!state.extraDirs.includes(dir)) {
+      state.extraDirs.push(dir);
+      localStorage.setItem('bridge.dirs', JSON.stringify(state.extraDirs));
+    }
+    setProject(dir);
+  } }, dirInput, h('button', { class: 'btn dark', type: 'submit' }, '添加'));
+  // 平时只是一个虚线按钮，点了才换成输入框：不让用得少的东西一直占着位置
+  const addBtn = h('button', { class: 'dashed', type: 'button', onclick: () => {
+    addBtn.hidden = true; addForm.hidden = false; dirInput.focus();
+  } }, icon('plus', 's18'), '输入路径，添加其他项目');
+  openSheet('切换项目', h('div', { class: 'sheet-body' },
+    h('div', { class: 'searchbox' }, icon('search', 's18'),
+      h('input', { class: 'field', type: 'search', placeholder: '搜索项目', 'aria-label': '搜索项目', oninput: e => draw(e.target.value.trim().toLowerCase()) })),
+    list, addBtn, addForm));
 }
 
 // 已经筛选了某个项目就直接输入第一句话；在「全部项目」下先选项目
@@ -810,13 +870,15 @@ function openNewSession() {
   if (!projects.length) { toast('还没有项目：先在「切换项目」里添加一个目录'); return; }
   let dir = state.project;
   const picks = h('div', { class: 'picks' });
+  const row = p => [avatar(p.name, p.dir), twoLines(p.name, shortDir(p.dir))];
   const draw = () => picks.replaceChildren(...projects.map(p => h('button', {
-    type: 'button', class: 'pick' + (p.dir === dir ? ' on' : ''), onclick: () => { dir = p.dir; draw(); },
-  }, h('div', { class: 'row-title' }, p.name), h('div', { class: 'row-meta' }, p.dir))));
+    type: 'button', class: p.dir === dir ? 'pick on' : 'pick', 'aria-pressed': String(p.dir === dir), onclick: () => { dir = p.dir; draw(); },
+  }, row(p), p.dir === dir && icon('check'))));
   draw();
+  const chosen = projects.find(p => p.dir === dir);
   const ta = h('textarea', { rows: '3', placeholder: '第一条消息，说说要做什么', 'aria-label': '开场消息' });
-  const go = h('button', { class: 'btn primary block', type: 'submit' }, '开始');
-  openSheet('新会话', h('form', { class: 'new', onsubmit: async e => {
+  const go = h('button', { class: 'btn primary big block', type: 'submit' }, '开始');
+  openSheet('新会话', h('form', { class: 'new sheet-body', onsubmit: async e => {
     e.preventDefault();
     const text = ta.value.trim();
     if (!dir) { toast('先选一个项目'); return; }
@@ -832,8 +894,8 @@ function openNewSession() {
       toast('创建失败：' + err.message);
     }
   } },
-    state.project ? h('p', { class: 'hint' }, `项目：${state.project}`) : [h('label', {}, '选择项目'), picks],
-    h('label', {}, '开场消息'), ta, go));
+    chosen ? h('div', { class: 'pick on' }, row(chosen)) : [h('label', {}, '选择项目'), picks],
+    h('label', {}, '开场消息'), ta, go), '取消');
 }
 
 function uaName(ua) {
@@ -865,15 +927,15 @@ async function openSettings() {
     }
     showLogin('', '已注销');
   };
-  openSheet('设置', h('div', { class: 'settings' },
+  openSheet('设置', h('div', { class: 'settings sheet-body' },
     h('label', {}, '已登录的设备'), list,
     confirmButton('注销此设备', '', () => logout('/api/logout')),
     confirmButton('注销全部设备', 'danger', () => logout('/api/logout-all'))));
   try {
     const devices = await api('/api/devices');
     list.replaceChildren(...devices.map(d => h('div', { class: 'pick' },
-      h('div', { class: 'row-title' }, uaName(d.userAgent), d.current && h('span', { class: 'tag' }, '当前设备')),
-      h('div', { class: 'row-meta' }, `最近使用 ${ago(d.lastSeenAt)} · 登录于 ${new Date(d.createdAt).toLocaleDateString('zh-CN')}`))));
+      twoLines(uaName(d.userAgent), `最近使用 ${ago(d.lastSeenAt)} · 登录于 ${new Date(d.createdAt).toLocaleDateString('zh-CN')}`),
+      d.current && chip('当前设备', 'blue'))));
   } catch {
     list.replaceChildren(h('p', { class: 'warn' }, '加载失败'));
   }
