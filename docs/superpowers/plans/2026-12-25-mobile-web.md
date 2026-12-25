@@ -1113,6 +1113,13 @@ test('login with a one-time token sets an HttpOnly cookie; the token cannot be r
   expect((await call('POST', '/api/login', { body: { token } })).status).toBe(401);
 });
 
+test('every authenticated request re-issues the cookie, so the 30 days slide in the browser too', async () => {
+  const { cookie } = await login();
+  const r = await call('GET', '/api/sessions', { cookie });
+  expect(String(r.headers['set-cookie']?.[0])).toBe(`${cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000`);
+  expect((await call('GET', '/api/sessions', {})).headers['set-cookie']).toBeUndefined();
+});
+
 test('through the public host the cookie is Secure; unknown hosts and foreign origins are rejected', async () => {
   const { setCookie, cookie } = await login('bridge.example.com');
   expect(setCookie).toContain('; Secure');
@@ -1392,6 +1399,8 @@ export class WebServer {
       return this.json(res, 200, { ok: true });
     }
     if (!auth.verify(cookie)) return this.json(res, 401, { error: 'unauthorized' });
+    // 每次请求都重发 Cookie：浏览器里的 30 天也跟着顺延，和服务端的滑动过期一致（登出接口随后会覆盖成清除）
+    res.setHeader('Set-Cookie', `${COOKIE}=${cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${DEVICE_MAX_AGE_S}${secure}`);
 
     if (method === 'GET') {
       if (p === '/api/events') return this.openStream(req, res, cookie!);
