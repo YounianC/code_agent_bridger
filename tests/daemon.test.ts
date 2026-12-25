@@ -53,7 +53,7 @@ const select = (id: string) => click({ action: 'switch', sessionId: id }, 'om_li
 const lastOf = (kind: string) => feishu.sent.filter(s => s.kind === kind).pop();
 const str = (x: unknown) => typeof x === 'string' ? x : JSON.stringify(x);
 
-function makeDaemon(overrides: { log?: (s: string) => void; desktop?: DesktopOps; titleFn?: (t: string) => Promise<string | null>; cfg?: Record<string, unknown> } = {}) {
+function makeDaemon(overrides: { log?: (s: string) => void; desktop?: DesktopOps; titleFn?: (t: string) => Promise<string | null>; cfg?: Record<string, unknown>; permissionCardDelayMs?: number } = {}) {
   const { cfg: cfgOverride, ...rest } = overrides;
   return new BridgeDaemon({
     cfg: {
@@ -1131,4 +1131,58 @@ test('web queue notice for a locally active session does not mention /now; Feish
   await select('s1');
   await msg('飞书排队');
   expect(str(lastOf('md')!.content)).toContain('🖥️ 会话正在电脑上活跃，已排队（发送 /now 强制投递）');
+});
+
+test('web-origin permission while the page is visible: the Feishu card waits; answering on the web cancels it', async () => {
+  daemon = makeDaemon({ permissionCardDelayMs: 40 });
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  daemon.setPageVisible(true);
+  await daemon.webSend('s1', '删掉临时文件');
+  const events: any[] = [];
+  daemon.subscribe(e => events.push(e));
+  const pending = daemon.handlePermissionRequest({ sessionId: 's1', toolName: 'Bash', input: { command: 'rm -rf tmp' } });
+  await tick();
+  expect(feishu.sent.filter(s => s.kind === 'card').length).toBe(0);
+  const view = daemon.pendingOf('s1')!;
+  expect(view).toMatchObject({ kind: 'permission', toolName: 'Bash', preview: 'rm -rf tmp' });
+  expect(daemon.webAnswer(view.requestId, { decision: 'allow' })).toBe(true);
+  expect(await pending).toEqual({ behavior: 'allow' });
+  await tick(80);
+  expect(feishu.sent.filter(s => s.kind === 'card').length).toBe(0); // 已处理，不再补发
+  expect(daemon.pendingOf('s1')).toBeNull();
+  expect(daemon.webAnswer(view.requestId, { decision: 'allow' })).toBe(false);
+  expect(events).toContainEqual({ type: 'permission', sessionId: 's1', requestId: view.requestId, state: 'pending' });
+  expect(events).toContainEqual({ type: 'permission', sessionId: 's1', requestId: view.requestId, state: 'resolved' });
+});
+
+test('an unanswered web-origin permission falls back to a Feishu card after the delay', async () => {
+  daemon = makeDaemon({ permissionCardDelayMs: 40 });
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  daemon.setPageVisible(true);
+  await daemon.webSend('s1', '删掉临时文件');
+  void daemon.handlePermissionRequest({ sessionId: 's1', toolName: 'Bash', input: { command: 'rm -rf tmp' } });
+  await tick();
+  expect(feishu.sent.filter(s => s.kind === 'card').length).toBe(0);
+  await tick(80);
+  expect(str(lastOf('card')!.content)).toContain('权限审批');
+});
+
+test('Feishu-origin permission is carded immediately; answering a choice on the web flips that card', async () => {
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  await select('s1');
+  await msg('帮我选个方案');
+  const pending = daemon.handlePermissionRequest({
+    sessionId: 's1', toolName: 'AskUserQuestion',
+    input: { questions: [{ question: '用哪个方案？', options: [{ label: '方案 A', description: '快' }, { label: '方案 B' }] }] },
+  });
+  await tick();
+  const card = lastOf('card')!;
+  expect(str(card.content)).toContain('需要你选择');
+  const view = daemon.pendingOf('s1')!;
+  expect(view).toMatchObject({ kind: 'choice', preview: '用哪个方案？', question: '用哪个方案？', options: [{ label: '方案 A', description: '快' }, { label: '方案 B' }] });
+  expect(daemon.webAnswer(view.requestId, { choice: '方案 B' })).toBe(true);
+  expect((await pending).message).toContain('方案 B');
+  await tick();
+  const update = feishu.sent.find(s => s.kind === 'update' && s.target === card.id)!;
+  expect(str(update.content)).toContain('已选择：方案 B');
 });

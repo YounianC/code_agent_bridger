@@ -6,7 +6,7 @@ import { Registry } from './db.js';
 import { threadTarget, type CardAction, type FeishuPort, type IncomingMessage } from './feishu/port.js';
 import {
   choiceCard, decisionCard, errorCard, menuCard, noticeCard, topicMenuCard, projectPickCard, resolvedCard,
-  sessionListCard, truncate, type SessionItem,
+  sessionListCard, truncate, type ChoiceOption, type SessionItem,
 } from './feishu/cards.js';
 import { parseIncoming } from './feishu/commands.js';
 import { BridgeServer } from './hooks/endpoint.js';
@@ -28,7 +28,9 @@ import {
   PLACEHOLDER_TITLE, RECENT_MAX, SessionCatalog, isBadTitle, isSyntheticText, oneLine, type TranscriptFile,
 } from './catalog.js';
 import type { HookEvent, MessageOrigin, PermissionDecision, SessionRow } from './types.js';
-import { BadRequestError, NotFoundError, type SendResult, type WebEvent } from './web/backend.js';
+import {
+  BadRequestError, NotFoundError, type PendingView, type PermissionAnswer, type SendResult, type WebEvent,
+} from './web/backend.js';
 
 const PERMISSION_TIMEOUT_MS = 1_800_000;
 const IMAGE_SEND_DELAY_MS = 300; // 图片排在正文之后
@@ -37,6 +39,7 @@ const RESPAWN_CHECK_MS = 5_000;        // 续跑期间检查桌面是否把进�
 const PUSH_DEBOUNCE_MS = 2_000;        // 本地活动推送的合并窗口
 const ACTIVITY_DEBOUNCE_MS = 300;      // 转录变化通知网页的合并窗口
 const PAGE_SIZE = 8;
+const PERMISSION_CARD_DELAY_MS = 20_000; // 页面在前台时，飞书审批卡片晚多久再发
 const RESTART_NOTICE = '⚠️ daemon 重启，上一轮已中断，可重发消息';
 
 // meta 表键：单聊里的「当前会话」「看进度的会话」「下一条消息新开会话的目录」
@@ -64,6 +67,7 @@ export interface DaemonDeps {
   log?: (s: string) => void;
   desktop?: DesktopOps;
   titleFn?: TitleFn; // 飞书新开会话的标题生成，默认调 claude haiku
+  permissionCardDelayMs?: number;
 }
 
 export class BridgeDaemon {
@@ -75,6 +79,8 @@ export class BridgeDaemon {
     resolve: (d: PermissionDecision) => void; sessionId: string; timer: NodeJS.Timeout;
     kind: 'choice' | 'permission'; // 选择卡片（AskUserQuestion）还是通用审批卡片
     cardMessageId?: string; // 审批卡片自身的消息 id，超时后用来刷成终态
+    view: PendingView;            // 给手机网页展示用
+    feishuTimer?: NodeJS.Timeout; // 延迟发飞书卡片的定时器
   }>();
   // requestId 带每次启动的随机前缀：daemon 重启后遗留卡片的点击不会命中新进程里的同序号请求
   private bootId = randomUUID().replace(/-/g, '').slice(0, 8);
@@ -86,6 +92,7 @@ export class BridgeDaemon {
   private sweepTimer?: NodeJS.Timeout;
   private desktop: DesktopOps;
   private titleFn: TitleFn;
+  private permissionCardDelayMs: number;
   private starting = new Set<string>();                 // tryDeliver 异步准备中的会话，防并发重复启动
   private blocked = new Map<string, 'desktop-busy'>();  // 最近一次未能投递的原因（用于给飞书提示）
   private retryTimers = new Map<string, NodeJS.Timeout>();
@@ -105,6 +112,7 @@ export class BridgeDaemon {
     this.log = d.log ?? (() => {});
     this.desktop = d.desktop ?? realDesktopOps();
     this.titleFn = d.titleFn ?? claudeTitleFn(d.cfg.claudeBin);
+    this.permissionCardDelayMs = d.permissionCardDelayMs ?? PERMISSION_CARD_DELAY_MS;
     this.catalog = new SessionCatalog({ projectsDir: d.cfg.projectsDir, reg: d.registry, desktop: this.desktop, now: this.now });
     this.feishu.onMessage(m => { void this.handleIncomingMessage(m); });
     this.feishu.onCardAction(a => { void this.handleCardAction(a); });
@@ -810,15 +818,19 @@ export class BridgeDaemon {
 
     // AskUserQuestion：选项渲染成按钮卡片，点选即回答；其余走通用审批卡片
     const q = req.toolName === 'AskUserQuestion' ? (req.input as any)?.questions?.[0] : null;
-    const card = q?.question && Array.isArray(q.options) && q.options.length
-      ? choiceCard({
-          requestId, sessionId: req.sessionId, question: q.question, label,
-          options: q.options.map((o: any) => ({ label: String(o.label), description: o.description ? String(o.description) : undefined })),
-        })
-      : decisionCard({
-          requestId, toolName: req.toolName, sessionId: req.sessionId, label,
-          inputPreview: typeof req.input === 'string' ? req.input : JSON.stringify(req.input ?? {}, null, 0),
-        });
+    const isChoice = !!(q?.question && Array.isArray(q.options) && q.options.length);
+    const options: ChoiceOption[] = isChoice
+      ? q.options.map((o: any) => ({ label: String(o.label), description: o.description ? String(o.description) : undefined }))
+      : [];
+    const inputPreview = typeof req.input === 'string' ? req.input : JSON.stringify(req.input ?? {}, null, 0);
+    const command = (req.input as any)?.command;
+    const card = isChoice
+      ? choiceCard({ requestId, sessionId: req.sessionId, question: q.question, label, options })
+      : decisionCard({ requestId, toolName: req.toolName, sessionId: req.sessionId, label, inputPreview });
+    const view: PendingView = isChoice
+      ? { requestId, kind: 'choice', toolName: req.toolName, preview: truncate(String(q.question), 800), question: String(q.question), options }
+      : { requestId, kind: 'permission', toolName: req.toolName, preview: truncate(typeof command === 'string' ? command : inputPreview, 500) };
+
     return new Promise<PermissionDecision>(resolve => {
       const timer = setTimeout(() => {
         const cardId = this.pendingPerms.get(requestId)?.cardMessageId;
@@ -827,9 +839,20 @@ export class BridgeDaemon {
         }
       }, PERMISSION_TIMEOUT_MS);
       timer.unref?.();
-      this.pendingPerms.set(requestId, { resolve, sessionId: req.sessionId, timer, kind: q ? 'choice' : 'permission' });
-      this.send('permission card', this.feishu.sendCard(this.to(req.sessionId), card)
+      const sendCard = () => this.send('permission card', this.feishu.sendCard(this.to(req.sessionId), card)
         .then(({ messageId }) => { const p = this.pendingPerms.get(requestId); if (p) p.cardMessageId = messageId; }));
+      // 页面在前台且这一轮是网页发起的：用户大概率直接在网页上点，飞书卡片晚一点再发，到时还没处理才发
+      let feishuTimer: NodeJS.Timeout | undefined;
+      if (this.turnOrigin.get(req.sessionId) === 'web' && this.pageVisible) {
+        feishuTimer = setTimeout(() => { if (this.pendingPerms.has(requestId)) sendCard(); }, this.permissionCardDelayMs);
+        feishuTimer.unref?.();
+      }
+      this.pendingPerms.set(requestId, {
+        resolve, sessionId: req.sessionId, timer, kind: isChoice ? 'choice' : 'permission', view, feishuTimer,
+      });
+      if (!feishuTimer) sendCard();
+      this.emit({ type: 'permission', sessionId: req.sessionId, requestId, state: 'pending' });
+      this.emit({ type: 'session', sessionId: req.sessionId });
     });
   }
 
@@ -859,9 +882,12 @@ export class BridgeDaemon {
     const pending = this.pendingPerms.get(requestId);
     if (!pending) return false; // 幂等：重复点击/超时后点击均忽略
     clearTimeout(pending.timer);
+    if (pending.feishuTimer) clearTimeout(pending.feishuTimer);
     this.pendingPerms.delete(requestId);
     this.handles.get(pending.sessionId)?.resumeTimeout();
     pending.resolve(d);
+    this.emit({ type: 'permission', sessionId: pending.sessionId, requestId, state: 'resolved' });
+    this.emit({ type: 'session', sessionId: pending.sessionId });
     return true;
   }
 
@@ -1120,6 +1146,35 @@ export class BridgeDaemon {
   // 只有 bridge 驱动的轮次能远程停；电脑上跑的要在电脑上停
   webStop(sessionId: string): string {
     return this.handles.has(sessionId) ? this.stopRun(sessionId) : '这个会话没有可以远程停止的轮次';
+  }
+
+  // 会话最新的挂起请求（同时挂多张时，和「直接发文字回答」回答的是同一张）
+  pendingOf(sessionId: string): PendingView | null {
+    return [...this.pendingPerms.values()].filter(p => p.sessionId === sessionId).pop()?.view ?? null;
+  }
+
+  // 在网页上处理审批/选择；飞书卡片已经发出的话，同步刷成终态
+  webAnswer(requestId: string, answer: PermissionAnswer): boolean {
+    const p = this.pendingPerms.get(requestId);
+    if (!p) return false;
+    const cardId = p.cardMessageId;
+    let decision: PermissionDecision; let title: string; let ok = true;
+    if ('choice' in answer) {
+      decision = { behavior: 'deny', message: `用户已在手机网页上选择：「${answer.choice}」。请按该选择继续执行，不要重复询问。` };
+      title = `✅ 已选择：${answer.choice}`;
+    } else if (answer.decision === 'allow') {
+      decision = { behavior: 'allow' };
+      title = '✅ 已允许（手机网页）';
+    } else {
+      decision = {
+        behavior: 'deny',
+        message: answer.message ? `用户拒绝了这次操作，并补充说明：「${answer.message}」。请按说明调整后继续。` : '用户拒绝',
+      };
+      title = '⛔ 已拒绝（手机网页）'; ok = false;
+    }
+    this.resolvePermission(requestId, decision);
+    if (cardId) this.send('web answered card', this.feishu.updateCard(cardId, resolvedCard({ title, ok })));
+    return true;
   }
 
   // ---- 发送 ----
