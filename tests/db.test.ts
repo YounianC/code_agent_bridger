@@ -63,3 +63,38 @@ test('listSessions filters by state', () => {
   expect(r.listSessions(['local-active']).map(s => s.sessionId)).toEqual(['a']);
   expect(r.listSessions().length).toBe(2);
 });
+
+test('queue remembers origin; a batch is web-origin only when every message is', () => {
+  const r = reg();
+  r.upsertSession({ sessionId: 's1', projectDir: '/p', transcriptPath: '/t.jsonl', now: 1 });
+  expect(r.queueOrigin('s1')).toBeNull();
+  r.enqueue('s1', 'a', 1, 'web');
+  expect(r.queueOrigin('s1')).toBe('web');
+  r.enqueue('s1', 'b', 2);
+  expect(r.queueOrigin('s1')).toBe('feishu');
+  expect(r.queuedTexts('s1')).toEqual(['a', 'b']);
+});
+
+test('old queue table without the origin column is migrated', () => {
+  const p = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-db-q-')), 'db.sqlite');
+  const old = new Database(p);
+  old.exec('CREATE TABLE queue (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL)');
+  old.prepare('INSERT INTO queue (session_id, text, created_at) VALUES (?, ?, ?)').run('s1', 'old', 1);
+  old.close();
+  const r = new Registry(p);
+  expect(r.queueOrigin('s1')).toBe('feishu');
+  expect(r.queuedTexts('s1')).toEqual(['old']);
+});
+
+test('web devices: add, touch, list newest first, delete, clear', () => {
+  const r = reg();
+  r.addWebDevice('h1', 'iPhone', 100);
+  r.addWebDevice('h2', 'iPad', 200);
+  expect(r.getWebDevice('h1')).toEqual({ tokenHash: 'h1', userAgent: 'iPhone', createdAt: 100, lastSeenAt: 100 });
+  r.touchWebDevice('h1', 300);
+  expect(r.listWebDevices().map(d => d.tokenHash)).toEqual(['h1', 'h2']);
+  r.deleteWebDevice('h1');
+  expect(r.getWebDevice('h1')).toBeUndefined();
+  r.clearWebDevices();
+  expect(r.listWebDevices()).toEqual([]);
+});

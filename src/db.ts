@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import type { SessionRow, SessionState } from './types.js';
+import type { MessageOrigin, SessionRow, SessionState, WebDeviceRow } from './types.js';
 
 const toRow = (r: any): SessionRow => ({
   sessionId: r.session_id, projectDir: r.project_dir, transcriptPath: r.transcript_path,
@@ -35,6 +35,13 @@ export class Registry {
     if (!cols.includes('topic_root')) this.db.exec('ALTER TABLE sessions ADD COLUMN topic_root TEXT');
     // 一个会话的所有话题根（话题置底会开新话题，旧话题里回复仍发给它）；sessions.topic_root 是最新那个，输出发到那里
     this.db.exec('CREATE TABLE IF NOT EXISTS topic_roots (root_id TEXT PRIMARY KEY, session_id TEXT NOT NULL)');
+    // 消息来源：网页发起的轮次不往飞书推正文。老库补列，老数据按飞书算
+    const qcols = (this.db.prepare('PRAGMA table_info(queue)').all() as any[]).map(c => c.name);
+    if (!qcols.includes('origin')) this.db.exec("ALTER TABLE queue ADD COLUMN origin TEXT NOT NULL DEFAULT 'feishu'");
+    // 手机网页的已登录设备：只存 Cookie 的哈希
+    this.db.exec(`CREATE TABLE IF NOT EXISTS web_devices (
+      token_hash TEXT PRIMARY KEY, user_agent TEXT NOT NULL,
+      created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL)`);
   }
 
   getSessionByTopic(rootId: string): SessionRow | undefined {
@@ -104,8 +111,19 @@ export class Registry {
     return rows.map(toRow);
   }
 
-  enqueue(id: string, text: string, now: number): void {
-    this.db.prepare('INSERT INTO queue (session_id, text, created_at) VALUES (?, ?, ?)').run(id, text, now);
+  enqueue(id: string, text: string, now: number, origin: MessageOrigin = 'feishu'): void {
+    this.db.prepare('INSERT INTO queue (session_id, text, created_at, origin) VALUES (?, ?, ?, ?)').run(id, text, now, origin);
+  }
+
+  /** 队列里这批消息的来源：全部来自网页才算 web；队列为空返回 null */
+  queueOrigin(id: string): MessageOrigin | null {
+    const r = this.db.prepare("SELECT COUNT(*) n, SUM(origin = 'web') w FROM queue WHERE session_id = ?").get(id) as any;
+    if (!r.n) return null;
+    return r.w === r.n ? 'web' : 'feishu';
+  }
+
+  queuedTexts(id: string): string[] {
+    return (this.db.prepare('SELECT text FROM queue WHERE session_id = ? ORDER BY id').all(id) as any[]).map(r => r.text);
   }
 
   dequeueAllMerged(id: string): string | null {
@@ -127,6 +145,33 @@ export class Registry {
 
   queueLength(id: string): number {
     return (this.db.prepare('SELECT COUNT(*) c FROM queue WHERE session_id = ?').get(id) as any).c;
+  }
+
+  addWebDevice(tokenHash: string, userAgent: string, now: number): void {
+    this.db.prepare('INSERT OR REPLACE INTO web_devices (token_hash, user_agent, created_at, last_seen_at) VALUES (?, ?, ?, ?)')
+      .run(tokenHash, userAgent, now, now);
+  }
+
+  getWebDevice(tokenHash: string): WebDeviceRow | undefined {
+    const r = this.db.prepare('SELECT * FROM web_devices WHERE token_hash = ?').get(tokenHash) as any;
+    return r ? { tokenHash: r.token_hash, userAgent: r.user_agent, createdAt: r.created_at, lastSeenAt: r.last_seen_at } : undefined;
+  }
+
+  touchWebDevice(tokenHash: string, now: number): void {
+    this.db.prepare('UPDATE web_devices SET last_seen_at = ? WHERE token_hash = ?').run(now, tokenHash);
+  }
+
+  listWebDevices(): WebDeviceRow[] {
+    return (this.db.prepare('SELECT * FROM web_devices ORDER BY last_seen_at DESC').all() as any[])
+      .map(r => ({ tokenHash: r.token_hash, userAgent: r.user_agent, createdAt: r.created_at, lastSeenAt: r.last_seen_at }));
+  }
+
+  deleteWebDevice(tokenHash: string): void {
+    this.db.prepare('DELETE FROM web_devices WHERE token_hash = ?').run(tokenHash);
+  }
+
+  clearWebDevices(): void {
+    this.db.prepare('DELETE FROM web_devices').run();
   }
 
   close(): void { this.db.close(); }

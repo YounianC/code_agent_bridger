@@ -31,3 +31,12 @@ export interface PermissionDecision {
   message?: string;
   updatedInput?: Record<string, unknown>;
 }
+
+export type MessageOrigin = 'feishu' | 'web';
+
+export interface WebDeviceRow {
+  tokenHash: string;
+  userAgent: string;
+  createdAt: number;
+  lastSeenAt: number;
+}

@@ -27,3 +27,11 @@ test('config file has 600 permission', () => {
 test('load without file throws helpful error', () => {
   expect(() => loadConfig(tmpDir())).toThrow(/bridge setup/);
 });
+
+test('web defaults: webPort 8748 and empty publicUrl', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-cfg-web-'));
+  saveConfig({ appId: 'a', appSecret: 's', ownerOpenId: 'ou' }, dir);
+  const cfg = loadConfig(dir);
+  expect(cfg.webPort).toBe(8748);
+  expect(cfg.publicUrl).toBe('');
+});
