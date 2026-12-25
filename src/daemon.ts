@@ -27,13 +27,15 @@ import {
 import {
   PLACEHOLDER_TITLE, RECENT_MAX, SessionCatalog, isBadTitle, isSyntheticText, oneLine, type TranscriptFile,
 } from './catalog.js';
-import type { HookEvent, PermissionDecision, SessionRow } from './types.js';
+import type { HookEvent, MessageOrigin, PermissionDecision, SessionRow } from './types.js';
+import { BadRequestError, NotFoundError, type SendResult, type WebEvent } from './web/backend.js';
 
 const PERMISSION_TIMEOUT_MS = 1_800_000;
 const IMAGE_SEND_DELAY_MS = 300; // 图片排在正文之后
 const DESKTOP_BUSY_RETRY_MS = 15_000;  // 桌面上正在跑/刚有活动时，隔多久再试投递
 const RESPAWN_CHECK_MS = 5_000;        // 续跑期间检查桌面是否把进程拉回来的间隔
 const PUSH_DEBOUNCE_MS = 2_000;        // 本地活动推送的合并窗口
+const ACTIVITY_DEBOUNCE_MS = 300;      // 转录变化通知网页的合并窗口
 const PAGE_SIZE = 8;
 
 // meta 表键：单聊里的「当前会话」「看进度的会话」「下一条消息新开会话的目录」
@@ -89,6 +91,10 @@ export class BridgeDaemon {
   private pushTimers = new Map<string, NodeJS.Timeout>();
   private fresh = new Set<string>();                    // 飞书上新开、还没有转录的会话（首轮用 --session-id）
   private catalog: SessionCatalog;
+  private listeners = new Set<(ev: WebEvent) => void>();   // 手机网页的事件订阅者
+  private activityTimers = new Map<string, NodeJS.Timeout>();
+  private turnOrigin = new Map<string, MessageOrigin>();   // 正在跑的这一轮是谁发起的
+  private pageVisible = false;                             // 手机网页是否在前台
 
   constructor(d: DaemonDeps) {
     this.cfg = d.cfg; this.reg = d.registry; this.feishu = d.feishu;
@@ -130,8 +136,8 @@ export class BridgeDaemon {
 
   async stop(): Promise<void> {
     if (this.sweepTimer) clearInterval(this.sweepTimer);
-    for (const t of [...this.retryTimers.values(), ...this.pushTimers.values()]) clearTimeout(t);
-    this.retryTimers.clear(); this.pushTimers.clear();
+    for (const t of [...this.retryTimers.values(), ...this.pushTimers.values(), ...this.activityTimers.values()]) clearTimeout(t);
+    this.retryTimers.clear(); this.pushTimers.clear(); this.activityTimers.clear();
     await this.watcher?.close();
     await this.server?.close();
     for (const h of this.handles.values()) h.stop();
@@ -150,6 +156,7 @@ export class BridgeDaemon {
     for (const s of this.reg.listSessions(['bridge-running'])) {
       this.reg.updateSession(s.sessionId, { state: 'idle' });
       this.out(s.sessionId, '⚠️ daemon 重启，上一轮已中断，可重发消息');
+      this.emit({ type: 'notice', sessionId: s.sessionId, text: '⚠️ daemon 重启，上一轮已中断，可重发消息' });
       void this.tryDeliver(s.sessionId);
     }
     for (const s of this.reg.listSessions(['idle', 'local-active'])) {
@@ -180,6 +187,7 @@ export class BridgeDaemon {
     }
     this.reg.updateSession(sessionId, patch);
     if (!isNew) return;
+    this.emit({ type: 'session', sessionId });
     // 分叉跟随：桌面端在双写后会把会话另存为新 id（完整拷贝历史），当前/看进度的指针跟随新分支
     const origin = this.findForkOrigin(sessionId, transcriptPath);
     if (!origin) return;
@@ -216,6 +224,32 @@ export class BridgeDaemon {
 
   private settled(): Promise<void> {
     return Promise.all([...this.registrations]).then(() => {});
+  }
+
+  // ---- 手机网页：事件 ----
+
+  subscribe(listener: (ev: WebEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  setPageVisible(visible: boolean): void { this.pageVisible = visible; }
+
+  private emit(ev: WebEvent): void {
+    for (const l of this.listeners) {
+      try { l(ev); } catch (e) { this.log(`web listener failed: ${(e as Error)?.message ?? e}`); }
+    }
+  }
+
+  // 转录有新内容：合并一小段时间后通知网页去拉增量
+  private emitActivity(sessionId: string): void {
+    if (this.activityTimers.has(sessionId)) return;
+    const t = setTimeout(() => {
+      this.activityTimers.delete(sessionId);
+      this.emit({ type: 'activity', sessionId });
+    }, ACTIVITY_DEBOUNCE_MS);
+    t.unref?.();
+    this.activityTimers.set(sessionId, t);
   }
 
   // ---- 当前会话 / 看进度 ----
@@ -280,6 +314,7 @@ export class BridgeDaemon {
   }
 
   handleTranscriptChange(p: { sessionId: string; transcriptPath: string }): void {
+    this.emitActivity(p.sessionId); // 网页看的是全部会话，不只是飞书关注的
     const row = this.reg.getSession(p.sessionId);
     if (!row) {
       this.registerSession(p.sessionId, p.transcriptPath, path.dirname(p.transcriptPath));
@@ -411,28 +446,39 @@ export class BridgeDaemon {
     return `${text.trim() ? text.trim() + '\n\n' : ''}[我在飞书上发了 ${paths.length} 张图片，请用 Read 工具查看]\n${list}`;
   }
 
-  private async deliverText(row: SessionRow, text: string): Promise<void> {
+  private async deliverText(row: SessionRow, text: string, origin: MessageOrigin = 'feishu'): Promise<SendResult> {
     const id = row.sessionId;
     if (row.state === 'archived') this.reg.updateSession(id, { state: 'idle' }); // 用户主动选的旧会话，恢复接收
-    this.reg.enqueue(id, text, this.now());
+    this.reg.enqueue(id, text, this.now(), origin);
+    this.emit({ type: 'session', sessionId: id });
+    // 排队提示：网页总能收到；飞书只在消息来自飞书时才回
+    const say = (t: string) => {
+      this.emit({ type: 'notice', sessionId: id, text: t });
+      if (origin !== 'web') this.out(id, t);
+    };
     const decision = decideDelivery(this.reg.getSession(id)!, this.now(), this.probes);
     if (decision === 'deliver' || (decision === 'queue-local-active' && !this.cfg.queueWhenActive)) {
       // 默认直投：本地活跃也立即续跑
       const started = await this.tryDeliver(id, decision === 'queue-local-active');
-      if (!started && this.reg.queueLength(id) > 0) {
-        // 并发已满或会话刚有活动：不能静默排队，用户会以为消息丢了
-        this.out(id, this.blocked.get(id) === 'desktop-busy'
-          ? '🖥️ 这个会话正在电脑上运行，已排队，等它跑完自动投递'
-          : '⏳ 已排队（并发已满或会话刚有活动），空闲后自动投递；/now 可强制投递');
-      }
+      if (started || this.reg.queueLength(id) === 0) return { status: 'started' };
+      // 并发已满或会话刚有活动：不能静默排队，用户会以为消息丢了
+      const deskBusy = this.blocked.get(id) === 'desktop-busy';
+      say(deskBusy
+        ? '🖥️ 这个会话正在电脑上运行，已排队，等它跑完自动投递'
+        : '⏳ 已排队（并发已满或会话刚有活动），空闲后自动投递；/now 可强制投递');
+      return { status: 'queued', reason: deskBusy ? 'desktop-busy' : 'concurrency' };
     }
-    else if (decision === 'queue-local-active') this.out(id, '🖥️ 会话正在电脑上活跃，已排队（发送 /now 强制投递）');
-    else this.out(id, '⏳ 会话忙碌中，已排队');
+    if (decision === 'queue-local-active') {
+      say('🖥️ 会话正在电脑上活跃，已排队（发送 /now 强制投递）');
+      return { status: 'queued', reason: 'desktop-busy' };
+    }
+    say('⏳ 会话忙碌中，已排队');
+    return { status: 'queued', reason: 'busy' };
   }
 
-  // 飞书上新开会话：指定 id 让 claude 用它建会话，之后与其他会话一样续跑
-  // 新会话：在话题里开（topicRoot）则绑定到话题、不动当前会话；否则（老流程）成为当前会话
-  private async startNewSession(dir: string, text: string, topicRoot?: string): Promise<void> {
+  // 新开会话：指定 id 让 claude 用它建会话，之后与其他会话一样续跑。返回会话 id。
+  // 在话题里开（topicRoot）则绑定到话题、不动当前会话；网页开的不动飞书的任何状态；否则（老流程）成为当前会话
+  private async startNewSession(dir: string, text: string, topicRoot?: string, origin: MessageOrigin = 'feishu'): Promise<string> {
     const id = randomUUID();
     const transcriptPath = path.join(transcriptDirFor(this.cfg.projectsDir, dir), `${id}.jsonl`);
     this.reg.upsertSession({ sessionId: id, projectDir: dir, transcriptPath, now: this.now() });
@@ -442,20 +488,25 @@ export class BridgeDaemon {
       this.reg.setTopic(id, topicRoot);
       // 话题卡片标题从「新会话」先换成首条消息，再换成起好的短标题
       this.send('topic root title', this.feishu.updateCard(topicRoot, this.topicCard(this.reg.getSession(id)!)));
-      void this.titleFn(text).then(title => {
-        if (!title) return;
-        this.reg.updateSession(id, { title });
-        const row = this.reg.getSession(id);
-        if (row?.topicRoot) this.send('topic root title', this.feishu.updateCard(row.topicRoot, this.topicCard(row)));
-      });
-    } else {
+    } else if (origin !== 'web') {
       this.reg.setMeta(META_CURRENT, id);
       this.reg.setMeta(META_NEW_DIR, null);
       this.out(id, '🆕 已新开会话，之后直接发消息即可继续');
     }
+    if (topicRoot || origin === 'web') {
+      void this.titleFn(text).then(title => {
+        if (!title) return;
+        this.reg.updateSession(id, { title });
+        this.emit({ type: 'session', sessionId: id });
+        const row = this.reg.getSession(id);
+        if (row?.topicRoot) this.send('topic root title', this.feishu.updateCard(row.topicRoot, this.topicCard(row)));
+      });
+    }
     this.fresh.add(id);
-    this.reg.enqueue(id, text, this.now());
+    this.reg.enqueue(id, text, this.now(), origin);
+    this.emit({ type: 'session', sessionId: id });
     await this.tryDeliver(id, true);
+    return id;
   }
 
   // 选完目录：在单聊底部开一个新会话话题，话题里的第一条消息就是开场。返回错误文案或 null
@@ -658,6 +709,7 @@ export class BridgeDaemon {
     if (!h) return '这个会话没有飞书驱动的轮次';
     h.stop();
     this.expirePending(id);
+    this.emit({ type: 'session', sessionId: id });
     const q = this.reg.queueLength(id);
     return '🛑 已请求终止当前轮次' + (q ? `，${q} 条排队消息会在停止后自动执行` : '');
   }
@@ -846,8 +898,11 @@ export class BridgeDaemon {
       this.scheduleRetry(sessionId); // 不能让消息静默躺在队列里
       return false;
     }
+    const origin: MessageOrigin = this.reg.queueOrigin(sessionId) ?? 'feishu';
     const prompt = this.reg.dequeueAllMerged(sessionId);
     if (!prompt) return false;
+    const web = origin === 'web'; // 网页发起的轮次：正文和进度不推飞书，页面自己从转录读
+    this.turnOrigin.set(sessionId, origin);
     const isNew = this.fresh.has(sessionId) && !fs.existsSync(row.transcriptPath);
     this.fresh.delete(sessionId);
     this.log(`deliver ${sessionId.slice(0, 8)}: force=${force} new=${isNew} prompt="${prompt.slice(0, 60)}"`);
@@ -876,16 +931,24 @@ export class BridgeDaemon {
         onAssistantText: t => {
           endProgress(true);
           lastStreamed = t;
+          this.emitActivity(sessionId);
+          if (web) return;
           this.out(sessionId, truncate(t));
           this.sendImagesIn(sessionId, t);
         },
         onToolUse: (name, input) => {
+          this.emitActivity(sessionId);
+          if (web) return;
           progress ??= new ProgressCard(this.feishu, this.to(sessionId), this.catalog.label(sessionId), this.log);
           progress.add(describeTool(name, input));
         },
         onResult: r => {
           endProgress(r.ok);
           this.log(`result ${sessionId.slice(0, 8)}: ok=${r.ok} len=${r.text.length}`);
+          this.emitActivity(sessionId);
+          // 失败的结果不一定写进转录，网页靠这条提示才看得到
+          if (!r.ok) this.emit({ type: 'notice', sessionId, text: `⚠️ ${oneLine(r.text || '执行失败且无输出', 200)}` });
+          if (web) { this.remind(sessionId, r.ok, r.text); return; }
           if (r.ok && r.text && r.text === lastStreamed) return; // 正文刚推过，不重复
           const text = r.text || (r.ok ? '完成（无文字输出）' : '执行失败且无输出，常见原因：会话无法从项目目录恢复');
           this.out(sessionId, truncate(`${r.ok ? '✅' : '⚠️'} ${text}`));
@@ -895,6 +958,8 @@ export class BridgeDaemon {
           endProgress(false);
           this.log(`error ${sessionId.slice(0, 8)}: ${e.slice(0, 300)}`);
           const [summary, ...rest] = e.split('\n');
+          this.emit({ type: 'notice', sessionId, text: `❌ ${summary}` });
+          if (web && this.pageVisible) return; // 页面在前台已经看到了
           this.send('error card', this.feishu.sendCard(this.to(sessionId),
             errorCard({ summary: `${this.catalog.label(sessionId)}\n${summary}`, stderrTail: rest.join('\n') })));
         },
@@ -902,6 +967,7 @@ export class BridgeDaemon {
       { claudeBin: this.cfg.claudeBin, bridgePort: this.cfg.port, mcpEntry: this.mcpEntry, permissionMode: this.cfg.permissionMode, chrome: this.cfg.chrome },
     );
     this.handles.set(sessionId, handle);
+    this.emit({ type: 'session', sessionId });
     // 续跑期间桌面可能把进程拉回来（用户点开了会话），空闲就再停掉，免得它加载写了一半的历史
     const respawnTimer = setInterval(() => {
       const pids = suppressRespawn(sessionId, this.desktop);
@@ -919,10 +985,21 @@ export class BridgeDaemon {
         try { readOffset = fs.statSync(cur.transcriptPath).size; } catch {}
         this.reg.updateSession(sessionId, { state: 'idle', lastActivityAt: this.now(), readOffset });
       }
+      this.turnOrigin.delete(sessionId);
+      this.emit({ type: 'session', sessionId });
+      this.emitActivity(sessionId);
       void this.tryDeliver(sessionId);
       this.drainQueued(); // 并发释放了，补投其他会话积压的消息
     });
     return true;
+  }
+
+  // 网页发起的轮次结束：页面不在前台才往飞书推一条提醒（带直达链接）
+  private remind(sessionId: string, ok: boolean, text: string): void {
+    if (this.pageVisible) return;
+    const link = this.cfg.publicUrl
+      ? `\n[在手机网页中打开](${this.cfg.publicUrl.replace(/\/$/, '')}/#/s/${sessionId})` : '';
+    this.out(sessionId, `📱 网页发起的轮次${ok ? '已完成' : '未完成'}\n${oneLine(text || '（无文字输出）', 120)}${link}`);
   }
 
   // 桌面上正在跑的会话没有事件会唤醒投递（未装 hooks 时尤其如此），定时重试直到投出或队列清空
@@ -1011,6 +1088,29 @@ export class BridgeDaemon {
     if (!procs.length) return '';
     if (procs.some(p => p.status && p.status !== 'idle')) return '🖥️ 电脑上运行中';
     return '🟢 电脑上已打开';
+  }
+
+  // ---- 手机网页：操作 ----
+
+  async webSend(sessionId: string, text: string): Promise<SendResult> {
+    await this.settled();
+    if (!this.ensureRegistered(sessionId)) throw new NotFoundError('会话不存在');
+    // 会话正挂着选择/审批卡片：这段文字就是回答
+    if (this.answerPendingWithText(sessionId, text)) return { status: 'answered' };
+    return this.deliverText(this.reg.getSession(sessionId)!, text, 'web');
+  }
+
+  async webNewSession(projectDir: string, text: string): Promise<{ sessionId: string }> {
+    if (!path.isAbsolute(projectDir)) throw new BadRequestError('项目目录必须是绝对路径');
+    let isDir = false;
+    try { isDir = fs.statSync(projectDir).isDirectory(); } catch { /* 不存在 */ }
+    if (!isDir) throw new BadRequestError('项目目录不存在');
+    return { sessionId: await this.startNewSession(projectDir, text, undefined, 'web') };
+  }
+
+  // 只有 bridge 驱动的轮次能远程停；电脑上跑的要在电脑上停
+  webStop(sessionId: string): string {
+    return this.handles.has(sessionId) ? this.stopRun(sessionId) : '这个会话没有可以远程停止的轮次';
   }
 
   // ---- 发送 ----

@@ -1024,3 +1024,68 @@ test('stopping while an approval card is pending expires it, so the next message
   await tick();
   expect(runs.at(-1)!.prompt).toBe('换个方案');
 });
+
+// ---- 手机网页 ----
+
+test('web-origin turn streams nothing to Feishu; a reminder is sent only when the page is not in the foreground', async () => {
+  await startSession('s1', transcriptWith('修复登录 bug'), '/p/app');
+  const events: any[] = [];
+  daemon.subscribe(e => events.push(e));
+  daemon.setPageVisible(true);
+  expect(await daemon.webSend('s1', '继续')).toEqual({ status: 'started' });
+  expect(runs[0].prompt).toBe('继续');
+  runs[0].ev.onAssistantText('正在处理');
+  runs[0].ev.onToolUse!('Bash', { command: 'ls' });
+  runs[0].handle.finish();
+  await tick();
+  expect(feishu.sent.length).toBe(0);
+  expect(events.some(e => e.type === 'session' && e.sessionId === 's1')).toBe(true);
+
+  daemon.setPageVisible(false);
+  await daemon.webSend('s1', '再来一次');
+  runs[1].handle.finish();
+  await tick();
+  expect(feishu.dump()).toContain('网页发起的轮次已完成');
+  expect(feishu.dump()).toContain('完成了');
+});
+
+test('a turn that merges Feishu and web messages is treated as Feishu-origin', async () => {
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  await select('s1');
+  await msg('第一条');
+  expect(await daemon.webSend('s1', '网页排队')).toEqual({ status: 'queued', reason: 'busy' });
+  await msg('飞书排队');
+  runs[0].handle.finish();
+  await tick();
+  expect(runs[1].prompt).toBe('网页排队\n\n飞书排队');
+  runs[1].ev.onAssistantText('混合轮次的输出');
+  await tick();
+  expect(feishu.dump()).toContain('混合轮次的输出');
+});
+
+test('web new session leaves the Feishu current session alone and validates the directory', async () => {
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  await select('s1');
+  const proj = path.join(dir, 'proj');
+  fs.mkdirSync(proj);
+  await tick();
+  const before = feishu.sent.length;
+  const { sessionId } = await daemon.webNewSession(proj, '新任务');
+  expect(runs[0]).toMatchObject({ sessionId, isNew: true, projectDir: proj, prompt: '新任务' });
+  expect(reg.getMeta('current')).toBe('s1');
+  expect(feishu.sent.length).toBe(before);
+  await expect(daemon.webNewSession('relative/x', 'a')).rejects.toThrow('绝对路径');
+  await expect(daemon.webNewSession(path.join(dir, 'nope'), 'a')).rejects.toThrow('不存在');
+  await expect(daemon.webSend('nope', 'a')).rejects.toThrow();
+});
+
+test('transcript changes emit one debounced activity event, for any session', async () => {
+  const tp = transcript('s9', [userLine('x')]);
+  await startSession('s9', tp);
+  const events: any[] = [];
+  daemon.subscribe(e => events.push(e));
+  daemon.handleTranscriptChange({ sessionId: 's9', transcriptPath: tp });
+  daemon.handleTranscriptChange({ sessionId: 's9', transcriptPath: tp });
+  await tick(400);
+  expect(events.filter(e => e.type === 'activity' && e.sessionId === 's9').length).toBe(1);
+});
