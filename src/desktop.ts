@@ -35,6 +35,8 @@ export interface DesktopOps {
   desktopIndex(): Map<string, string>;
   /** 桌面侧边栏置顶（加了星标）会话的 cliSessionId，按侧边栏顺序 */
   pinnedSessionIds(): string[];
+  /** 在桌面 App 里归档了的会话的 cliSessionId（「最近」列表不列它们） */
+  archivedSessionIds(): Set<string>;
   /** 转录里最近一条真实用户输入的 entrypoint */
   lastUserEntrypoint(transcriptPath: string): string | null;
 }
@@ -80,8 +82,8 @@ export function realDesktopOps(opts: { sessionsDir?: string; desktopSessionsDir?
   const desktopConfig = opts.desktopConfig ?? path.join(appDir, 'claude_desktop_config.json');
 
   // 桌面会话记录：<账号>/<组织>/local_<id>.json，含 cliSessionId / title / isArchived / isStarred
-  type DeskRec = { localId: string; cliSessionId: string; title: string; starred: boolean };
-  const readDesk = (): DeskRec[] => {
+  type DeskRec = { localId: string; cliSessionId: string; title: string; starred: boolean; archived: boolean };
+  const readAllDesk = (): DeskRec[] => {
     const out: DeskRec[] = [];
     const ls = (p: string) => { try { return fs.readdirSync(p); } catch { return []; } };
     for (const a of ls(desktopDir)) for (const o of ls(path.join(desktopDir, a))) {
@@ -89,10 +91,10 @@ export function realDesktopOps(opts: { sessionsDir?: string; desktopSessionsDir?
         if (!f.startsWith('local_') || !f.endsWith('.json')) continue;
         try {
           const j = JSON.parse(fs.readFileSync(path.join(desktopDir, a, o, f), 'utf8'));
-          if (j?.cliSessionId && !j.isArchived) {
+          if (j?.cliSessionId) {
             out.push({
               localId: f.slice(0, -5), cliSessionId: String(j.cliSessionId), title: String(j.title || '桌面会话'),
-              starred: j.isStarred === true,
+              starred: j.isStarred === true, archived: !!j.isArchived,
             });
           }
         } catch { /* 跳过 */ }
@@ -100,6 +102,9 @@ export function realDesktopOps(opts: { sessionsDir?: string; desktopSessionsDir?
     }
     return out;
   };
+
+  // 归档了的不算桌面会话：标题、置顶都不看它
+  const readDesk = (): DeskRec[] => readAllDesk().filter(r => !r.archived);
 
   const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   // 防 PID 复用误杀：登记文件可能是残留，确认该 PID 当前确实是 claude 进程
@@ -155,6 +160,12 @@ export function realDesktopOps(opts: { sessionsDir?: string; desktopSessionsDir?
       const at = (r: DeskRec) => rank.get(r.localId) ?? Infinity; // 不在顺序里的排最后
       return readDesk().filter(r => r.starred).sort((a, b) => at(a) - at(b)).map(r => r.cliSessionId);
     },
+    // 同一个会话有多条记录时，只要还有一条没归档，桌面上就还看得到它，不算已归档
+    archivedSessionIds() {
+      const all = readAllDesk();
+      const live = new Set(all.filter(r => !r.archived).map(r => r.cliSessionId));
+      return new Set(all.filter(r => r.archived && !live.has(r.cliSessionId)).map(r => r.cliSessionId));
+    },
     lastUserEntrypoint(transcriptPath) {
       return lastUserEntrypoint(transcriptPath);
     },
@@ -188,5 +199,5 @@ export const noopDesktopOps: DesktopOps = {
   allProcs: () => [],
   findProcs: () => [], kill: () => false, isAlive: () => false,
   desktopTitle: () => null, lastUserEntrypoint: () => null,
-  desktopIndex: () => new Map(), pinnedSessionIds: () => [],
+  desktopIndex: () => new Map(), pinnedSessionIds: () => [], archivedSessionIds: () => new Set(),
 };

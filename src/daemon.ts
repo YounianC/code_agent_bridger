@@ -27,7 +27,7 @@ import {
   DESKTOP_ENTRYPOINT, prepareForHeadless, realDesktopOps, suppressRespawn, type ClaudeProc, type DesktopOps,
 } from './desktop.js';
 import {
-  PLACEHOLDER_TITLE, RECENT_MAX, SessionCatalog, isBadTitle, isSyntheticText, oneLine, type TranscriptFile,
+  PLACEHOLDER_TITLE, SessionCatalog, isBadTitle, isSyntheticText, oneLine, type TranscriptFile,
 } from './catalog.js';
 import type { HookEvent, MessageOrigin, PermissionDecision, SessionRow } from './types.js';
 import {
@@ -1123,9 +1123,7 @@ export class BridgeDaemon {
     if (kind === 'pinned') {
       pool = this.desktop.pinnedSessionIds().map(id => byId.get(id)).filter((f): f is TranscriptFile => !!f);
     } else {
-      // 没有任何真实对话的空白会话（新建/切换 tab 产生）不列出；按最后一次对话时间排序
-      pool = files.slice(0, RECENT_MAX).filter(f => this.catalog.titleOf(f) != null)
-        .sort((a, b) => this.catalog.lastTalkAt(b) - this.catalog.lastTalkAt(a));
+      pool = this.catalog.recent(files);
     }
     const start = kind === 'recent' ? page * PAGE_SIZE : 0;
     const slice = kind === 'recent' ? pool.slice(start, start + PAGE_SIZE) : pool;
@@ -1264,9 +1262,7 @@ export class BridgeDaemon {
       ...[...procs].filter(([, ps]) => ps.some(p => p.status && p.status !== 'idle')).map(([id]) => id),
     ])], false);
     const pinned = take(this.catalog.pinnedIds(), true);
-    // 没有任何真实对话的空白会话不列出；按最后一次对话时间排序
-    const recent = take(files.slice(0, RECENT_MAX).filter(f => this.catalog.titleOf(f) != null)
-      .sort((a, b) => this.catalog.lastTalkAt(b) - this.catalog.lastTalkAt(a)).map(f => f.sessionId), true);
+    const recent = take(this.catalog.recent(files).map(f => f.sessionId), true);
     return { attention, running, pinned, recent };
   }
 

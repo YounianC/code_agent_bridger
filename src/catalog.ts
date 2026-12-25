@@ -9,7 +9,7 @@ import type { SessionRow } from './types.js';
 
 export const PLACEHOLDER_TITLE = '新会话';
 export const RECENT_MAX = 80;       // 最近会话最多看多少个转录
-const DESK_INDEX_TTL_MS = 30_000;   // 桌面会话标题索引、置顶列表的缓存
+const DESK_INDEX_TTL_MS = 30_000;   // 桌面会话标题索引、置顶列表、归档列表的缓存
 
 // 合成消息（命令注入/skill 注入/系统提示）不适合做标题
 export function isSyntheticText(t: string): boolean {
@@ -31,6 +31,7 @@ export interface TranscriptFile { sessionId: string; transcriptPath: string; mti
 export class SessionCatalog {
   private deskCache?: { at: number; index: Map<string, string> };
   private pinnedCache?: { at: number; ids: string[] };
+  private archivedCache?: { at: number; ids: Set<string> };
   private turnAtCache = new Map<string, { mtimeMs: number; at: number }>();
   private previewCache = new Map<string, { mtimeMs: number; text: string }>();
   private cwdCache = new Map<string, string>();
@@ -83,6 +84,24 @@ export class SessionCatalog {
       this.pinnedCache = { at: this.d.now(), ids: this.d.desktop.pinnedSessionIds() };
     }
     return this.pinnedCache.ids;
+  }
+
+  // 在桌面 App 里归档了的会话，同样短时间缓存
+  private archivedIds(): Set<string> {
+    if (!this.archivedCache || this.d.now() - this.archivedCache.at > DESK_INDEX_TTL_MS) {
+      this.archivedCache = { at: this.d.now(), ids: this.d.desktop.archivedSessionIds() };
+    }
+    return this.archivedCache.ids;
+  }
+
+  // 「最近」里列哪些，飞书和手机网页共用：去掉桌面上归档了的，取最近改过的 RECENT_MAX 个，
+  // 再去掉没有任何真实对话的空白会话（新建 / 切换 tab 产生），按最后一次对话时间排序。
+  // 归档了的只是不列在这里：正在跑或等处理的照样显示在各自的分组里，知道 id 也照样能打开
+  recent(files: TranscriptFile[] = this.scan()): TranscriptFile[] {
+    const archived = this.archivedIds();
+    return files.filter(f => !archived.has(f.sessionId)).slice(0, RECENT_MAX)
+      .filter(f => this.titleOf(f) != null)
+      .sort((a, b) => this.lastTalkAt(b) - this.lastTalkAt(a));
   }
 
   // 标题优先级：桌面 App 标题 > 已登记标题 > 转录摘要 / 首条提问；都没有说明是空白会话

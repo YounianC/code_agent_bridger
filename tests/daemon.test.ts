@@ -558,7 +558,7 @@ function desktopOps(status: 'idle' | 'busy', lastEntry: string | null = 'claude-
     isAlive: pid => alive.has(pid),
     desktopTitle: () => '暗号测试',
     desktopIndex: () => new Map([['s1', '暗号测试']]),
-    pinnedSessionIds: () => [],
+    pinnedSessionIds: () => [], archivedSessionIds: () => new Set(),
     lastUserEntrypoint: () => lastEntry,
   };
   return ops;
@@ -1235,6 +1235,33 @@ test('a typed reply to AskUserQuestion without options is still a direct answer,
   expect(daemon.pendingOf('s1')!.kind).toBe('permission'); // 网页按通用审批展示
   await msg('叫 bridge');
   expect((await pending).message).toContain('直接回复：「叫 bridge」');
+});
+
+test('sessions archived in the desktop app are left out of the recent lists, but still show while running', async () => {
+  daemon.stop();
+  daemon = makeDaemon({ desktop: { ...noopDesktopOps, archivedSessionIds: () => new Set(['old1', 'old2']) } });
+  const keep = transcript('keep1', [userLine('还在用的', { cwd: '/w/alpha' }), asstLine('好')], '-w-alpha');
+  const old1 = transcript('old1', [userLine('归档了的', { cwd: '/w/alpha' }), asstLine('好')], '-w-alpha');
+  const old2 = transcript('old2', [userLine('归档了但正在跑', { cwd: '/w/alpha' }), asstLine('好')], '-w-alpha');
+  await startSession('keep1', keep, '/w/alpha');
+  await startSession('old1', old1, '/w/alpha');
+  await startSession('old2', old2, '/w/alpha');
+
+  // 飞书的最近会话
+  await click({ action: 'list', page: '0' });
+  const card = str(lastOf('update')!.content);
+  expect(card).toContain('还在用的');
+  expect(card).not.toContain('归档了的');
+  expect(card).not.toContain('归档了但正在跑');
+
+  // 网页：最近里没有；正在跑的不藏
+  await daemon.webSend('old2', '继续');
+  const g = daemon.webListSessions();
+  expect(g.running.map(s => s.id)).toEqual(['old2']);
+  expect(g.recent.map(s => s.id)).toEqual(['keep1']);
+  expect(daemon.webListProjects()).toEqual([{ dir: '/w/alpha', name: 'alpha', sessions: 2, running: 1, pending: 0 }]);
+  // 知道 id 的话仍然能打开（比如飞书提醒里的直达链接）
+  expect(daemon.webGetSession('old1')).toMatchObject({ id: 'old1', title: '归档了的' });
 });
 
 test('web session list: one group per session by priority; the project filter only narrows pinned and recent', async () => {

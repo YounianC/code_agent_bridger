@@ -34,7 +34,7 @@ function fakeOps(procs: ReturnType<typeof desk>[]): DesktopOps & { killed: numbe
     kill: pid => { killed.push(pid); alive.delete(pid); return true; },
     isAlive: pid => alive.has(pid),
     desktopTitle: () => 'T', lastUserEntrypoint: () => null,
-    desktopIndex: () => new Map(), pinnedSessionIds: () => [],
+    desktopIndex: () => new Map(), pinnedSessionIds: () => [], archivedSessionIds: () => new Set(),
   };
 }
 
@@ -123,6 +123,21 @@ test('realDesktopOps.pinnedSessionIds only counts starred sessions; pinnedOrder 
   // 配置文件读不到：星标的照样算置顶，只是没有顺序可依
   const noCfg = realDesktopOps({ sessionsDir: tmp(), desktopSessionsDir: dir, desktopConfig: path.join(tmp(), 'missing.json') });
   expect(noCfg.pinnedSessionIds().sort()).toEqual(['cli-a', 'cli-d', 'cli-e']);
+});
+
+test('realDesktopOps.archivedSessionIds lists sessions archived in the desktop app', () => {
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'acc', 'org'), { recursive: true });
+  const rec = (id: string, cli: string, extra = {}) =>
+    fs.writeFileSync(path.join(dir, 'acc', 'org', `local_${id}.json`), JSON.stringify({ cliSessionId: cli, title: `T${id}`, ...extra }));
+  rec('a', 'cli-a');
+  rec('b', 'cli-b', { isArchived: true });
+  rec('c', 'cli-c', { isArchived: false });
+  // 同一个会话有两条记录、只归档了其中一条：桌面上还看得到它，不算已归档
+  rec('d1', 'cli-d', { isArchived: true }); rec('d2', 'cli-d');
+  const ops = realDesktopOps({ sessionsDir: tmp(), desktopSessionsDir: dir });
+  expect([...ops.archivedSessionIds()]).toEqual(['cli-b']);
+  expect(realDesktopOps({ sessionsDir: tmp(), desktopSessionsDir: path.join(tmp(), 'missing') }).archivedSessionIds().size).toBe(0);
 });
 
 test('lastUserEntrypoint skips tool results and meta entries', () => {
