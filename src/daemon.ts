@@ -14,7 +14,7 @@ import {
   ARCHIVE_AFTER_MS, decideDelivery, finalCheck, livePidProbe, type Probes,
 } from './state.js';
 import {
-  extractCwd, extractFirstUserText, extractSummary, firstLineKey, lastTurnAt, readIncremental, readTailTurns,
+  extractCwd, firstLineKey, readIncremental, readTailTurns,
 } from './transcript.js';
 import { findImagePaths } from './images.js';
 import { ProgressCard, describeTool } from './progress.js';
@@ -24,6 +24,9 @@ import { claudeTitleFn, type TitleFn } from './title.js';
 import {
   DESKTOP_ENTRYPOINT, prepareForHeadless, realDesktopOps, suppressRespawn, type DesktopOps,
 } from './desktop.js';
+import {
+  PLACEHOLDER_TITLE, RECENT_MAX, SessionCatalog, isBadTitle, isSyntheticText, oneLine, type TranscriptFile,
+} from './catalog.js';
 import type { HookEvent, PermissionDecision, SessionRow } from './types.js';
 
 const PERMISSION_TIMEOUT_MS = 1_800_000;
@@ -31,31 +34,13 @@ const IMAGE_SEND_DELAY_MS = 300; // 图片排在正文之后
 const DESKTOP_BUSY_RETRY_MS = 15_000;  // 桌面上正在跑/刚有活动时，隔多久再试投递
 const RESPAWN_CHECK_MS = 5_000;        // 续跑期间检查桌面是否把进程拉回来的间隔
 const PUSH_DEBOUNCE_MS = 2_000;        // 本地活动推送的合并窗口
-const DESK_INDEX_TTL_MS = 30_000;      // 桌面会话标题索引缓存
 const PAGE_SIZE = 8;
-const RECENT_MAX = 80;                 // 最近会话最多翻到多少条
-const PLACEHOLDER_TITLE = '新会话';
 
 // meta 表键：单聊里的「当前会话」「看进度的会话」「下一条消息新开会话的目录」
 const META_CURRENT = 'current';
 const META_WATCHING = 'watching';
 const META_NEW_DIR = 'newDir';
 const metaNewTopic = (rootId: string) => `newTopic:${rootId}`; // 还没发开场消息的新会话话题 -> 项目目录
-
-// 合成消息（命令注入/skill 注入/系统提示）不适合做标题
-function isSyntheticText(t: string): boolean {
-  return t.startsWith('<') || t.startsWith('Caveat:') || t.startsWith('Base directory for this skill');
-}
-
-// 占位或从合成消息误抓的标题，允许后续活动时重新提取
-function isBadTitle(t: string | null): boolean {
-  return !t || t === PLACEHOLDER_TITLE || isSyntheticText(t);
-}
-
-function oneLine(t: string, max = 60): string {
-  const s = t.replace(/\s+/g, ' ').trim();
-  return s.length > max ? s.slice(0, max - 1) + '…' : s;
-}
 
 function ago(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -77,8 +62,6 @@ export interface DaemonDeps {
   desktop?: DesktopOps;
   titleFn?: TitleFn; // 飞书新开会话的标题生成，默认调 claude haiku
 }
-
-interface TranscriptFile { sessionId: string; transcriptPath: string; mtimeMs: number }
 
 export class BridgeDaemon {
   private cfg: BridgeConfig; private reg: Registry; private feishu: FeishuPort;
@@ -105,8 +88,7 @@ export class BridgeDaemon {
   private retryTimers = new Map<string, NodeJS.Timeout>();
   private pushTimers = new Map<string, NodeJS.Timeout>();
   private fresh = new Set<string>();                    // 飞书上新开、还没有转录的会话（首轮用 --session-id）
-  private deskCache?: { at: number; index: Map<string, string> };
-  private turnAtCache = new Map<string, { mtimeMs: number; at: number }>(); // 转录路径 -> 最后对话时间
+  private catalog: SessionCatalog;
 
   constructor(d: DaemonDeps) {
     this.cfg = d.cfg; this.reg = d.registry; this.feishu = d.feishu;
@@ -115,6 +97,7 @@ export class BridgeDaemon {
     this.log = d.log ?? (() => {});
     this.desktop = d.desktop ?? realDesktopOps();
     this.titleFn = d.titleFn ?? claudeTitleFn(d.cfg.claudeBin);
+    this.catalog = new SessionCatalog({ projectsDir: d.cfg.projectsDir, reg: d.registry, desktop: this.desktop, now: this.now });
     this.feishu.onMessage(m => { void this.handleIncomingMessage(m); });
     this.feishu.onCardAction(a => { void this.handleCardAction(a); });
   }
@@ -155,7 +138,7 @@ export class BridgeDaemon {
   }
 
   recover(): void {
-    for (const f of this.scanTranscripts()) {
+    for (const f of this.catalog.scan()) {
       if (!this.reg.getSession(f.sessionId) && this.now() - f.mtimeMs < ARCHIVE_AFTER_MS) {
         this.registerSession(f.sessionId, f.transcriptPath, path.dirname(f.transcriptPath));
       }
@@ -192,7 +175,7 @@ export class BridgeDaemon {
     const patch: Partial<SessionRow> = { lastActivityAt: now };
     if (pid != null) patch.pid = pid;
     if (isBadTitle(row.title)) {
-      const t = this.extractTitle(transcriptPath);
+      const t = this.catalog.extractTitle(transcriptPath);
       patch.title = t ?? row.title ?? PLACEHOLDER_TITLE;
     }
     this.reg.updateSession(sessionId, patch);
@@ -211,11 +194,6 @@ export class BridgeDaemon {
     const w = this.watching();
     if (w.includes(origin.sessionId)) this.setWatching(w.map(x => x === origin.sessionId ? sessionId : x));
     this.out(sessionId, '🔀 会话在本地分叉延续，已自动跟随新分支');
-  }
-
-  private extractTitle(transcriptPath: string): string | null {
-    const s = extractSummary(transcriptPath) ?? extractFirstUserText(transcriptPath, isSyntheticText);
-    return s ? oneLine(s) : null;
   }
 
   // 在同一转录目录下找首行 uuid 相同、文件不大于新转录、且被关注（当前/看进度/有积压）的会话
@@ -529,7 +507,7 @@ export class BridgeDaemon {
         update(err ? noticeCard('⚠️ 开话题失败', err) : this.buildList(v.kind === 'pinned' ? 'pinned' : 'recent', Number(v.page) || 0));
         return;
       }
-      case 'new': update(projectPickCard(this.recentDirs())); return;
+      case 'new': update(projectPickCard(this.catalog.recentDirs())); return;
       case 'newdir': {
         if (!v.dir) return;
         const err = await this.openNewSessionTopic(v.dir);
@@ -538,7 +516,7 @@ export class BridgeDaemon {
       }
       case 'stop': {
         const id = v.sessionId ?? this.currentId(); // 旧版卡片没带 sessionId
-        update(noticeCard('⏹ 停止', id ? `**${this.label(id)}**\n${this.stopRun(id)}` : '当前没有选中的会话'));
+        update(noticeCard('⏹ 停止', id ? `**${this.catalog.label(id)}**\n${this.stopRun(id)}` : '当前没有选中的会话'));
         return;
       }
       case 'topic-menu':
@@ -605,7 +583,7 @@ export class BridgeDaemon {
 
   // 会话名、状态、最近一轮对话（切换/开话题时展示）
   private summaryLines(row: SessionRow): string[] {
-    const lines = [`**${this.label(row.sessionId)}**`, this.statusText(row) || '空闲，直接发消息即可继续'];
+    const lines = [`**${this.catalog.label(row.sessionId)}**`, this.statusText(row) || '空闲，直接发消息即可继续'];
     const turns = readTailTurns(row.transcriptPath).filter(t => !(t.type === 'user' && isSyntheticText(t.text)));
     const lastUser = [...turns].reverse().find(t => t.type === 'user');
     const lastAsst = [...turns].reverse().find(t => t.type === 'assistant');
@@ -654,7 +632,7 @@ export class BridgeDaemon {
 
   // 只放会话名和一行提示，保持短小：话题列表/聊天里一眼看出是哪件事；最近一轮的上下文放进话题里的第一条
   private topicCard(row: SessionRow): object {
-    return noticeCard(this.topicTitle(row.sessionId), '👇 点下面的回复进入话题，在话题里发消息就是发给这个会话', false);
+    return noticeCard(this.catalog.topicTitle(row.sessionId), '👇 点下面的回复进入话题，在话题里发消息就是发给这个会话', false);
   }
 
   // 关闭话题：解绑，之后这个话题里的消息不再转给会话
@@ -672,7 +650,7 @@ export class BridgeDaemon {
     this.reg.setMeta(META_CURRENT, null);
     this.setWatching(this.watching().filter(x => x !== cur));
     const hint = this.refreshHint(cur);
-    return `已交还：${this.label(cur)}\n\n${hint ?? '回电脑直接继续即可'}`;
+    return `已交还：${this.catalog.label(cur)}\n\n${hint ?? '回电脑直接继续即可'}`;
   }
 
   private stopRun(id: string): string {
@@ -716,7 +694,7 @@ export class BridgeDaemon {
     const status = !running ? this.statusText(row) || '空闲'
       : [stopping ? '🛑 停止中' : '⚙️ 飞书运行中', q ? `📥 排队 ${q} 条` : ''].filter(Boolean).join(' · ');
     return topicMenuCard({
-      root, title: this.topicTitle(id), status, notice,
+      root, title: this.catalog.topicTitle(id), status, notice,
       canStop: running && !stopping, canDeliver: !running && q > 0,
     });
   }
@@ -753,11 +731,11 @@ export class BridgeDaemon {
   // 列表里的会话可能还没登记（很久没活动），切换/关注前补登记
   private ensureRegistered(id: string): boolean {
     if (this.reg.getSession(id)) return true;
-    const f = this.scanTranscripts().find(x => x.sessionId === id);
+    const f = this.catalog.scan().find(x => x.sessionId === id);
     if (!f) return false;
     const projectDir = extractCwd(f.transcriptPath) ?? path.dirname(f.transcriptPath);
     this.reg.upsertSession({ sessionId: id, projectDir, transcriptPath: f.transcriptPath, now: f.mtimeMs });
-    this.reg.updateSession(id, { title: this.extractTitle(f.transcriptPath) ?? PLACEHOLDER_TITLE, state: 'idle' });
+    this.reg.updateSession(id, { title: this.catalog.extractTitle(f.transcriptPath) ?? PLACEHOLDER_TITLE, state: 'idle' });
     return true;
   }
 
@@ -768,7 +746,7 @@ export class BridgeDaemon {
     const requestId = `r${this.bootId}_${++this.permSeq}`;
     this.handles.get(req.sessionId)?.pauseTimeout();
     this.log(`permission ${req.sessionId.slice(0, 8)}: ${req.toolName} -> ${requestId}`);
-    const label = this.label(req.sessionId);
+    const label = this.catalog.label(req.sessionId);
 
     // AskUserQuestion：选项渲染成按钮卡片，点选即回答；其余走通用审批卡片
     const q = req.toolName === 'AskUserQuestion' ? (req.input as any)?.questions?.[0] : null;
@@ -902,7 +880,7 @@ export class BridgeDaemon {
           this.sendImagesIn(sessionId, t);
         },
         onToolUse: (name, input) => {
-          progress ??= new ProgressCard(this.feishu, this.to(sessionId), this.label(sessionId), this.log);
+          progress ??= new ProgressCard(this.feishu, this.to(sessionId), this.catalog.label(sessionId), this.log);
           progress.add(describeTool(name, input));
         },
         onResult: r => {
@@ -918,7 +896,7 @@ export class BridgeDaemon {
           this.log(`error ${sessionId.slice(0, 8)}: ${e.slice(0, 300)}`);
           const [summary, ...rest] = e.split('\n');
           this.send('error card', this.feishu.sendCard(this.to(sessionId),
-            errorCard({ summary: `${this.label(sessionId)}\n${summary}`, stderrTail: rest.join('\n') })));
+            errorCard({ summary: `${this.catalog.label(sessionId)}\n${summary}`, stderrTail: rest.join('\n') })));
         },
       },
       { claudeBin: this.cfg.claudeBin, bridgePort: this.cfg.port, mcpEntry: this.mcpEntry, permissionMode: this.cfg.permissionMode, chrome: this.cfg.chrome },
@@ -983,24 +961,24 @@ export class BridgeDaemon {
     const cur = this.currentId();
     const row = cur ? this.reg.getSession(cur) : undefined;
     const card = menuCard({
-      current: row ? { sessionId: row.sessionId, label: this.label(row.sessionId), status: this.statusText(row) || '空闲' } : null,
+      current: row ? { sessionId: row.sessionId, label: this.catalog.label(row.sessionId), status: this.statusText(row) || '空闲' } : null,
       pendingNewDir: this.reg.getMeta(META_NEW_DIR),
-      watching: this.watching().filter(id => id !== cur).map(id => this.label(id)),
+      watching: this.watching().filter(id => id !== cur).map(id => this.catalog.label(id)),
     }) as any;
     if (prefix) card.elements.unshift({ tag: 'markdown', content: `**${prefix}**` });
     return card;
   }
 
   private buildList(kind: 'recent' | 'pinned', page: number): object {
-    const files = this.scanTranscripts();
+    const files = this.catalog.scan();
     const byId = new Map(files.map(f => [f.sessionId, f]));
     let pool: TranscriptFile[];
     if (kind === 'pinned') {
       pool = this.desktop.pinnedSessionIds().map(id => byId.get(id)).filter((f): f is TranscriptFile => !!f);
     } else {
       // 没有任何真实对话的空白会话（新建/切换 tab 产生）不列出；按最后一次对话时间排序
-      pool = files.slice(0, RECENT_MAX).filter(f => this.titleOf(f) != null)
-        .sort((a, b) => this.lastTalkAt(b) - this.lastTalkAt(a));
+      pool = files.slice(0, RECENT_MAX).filter(f => this.catalog.titleOf(f) != null)
+        .sort((a, b) => this.catalog.lastTalkAt(b) - this.catalog.lastTalkAt(a));
     }
     const start = kind === 'recent' ? page * PAGE_SIZE : 0;
     const slice = kind === 'recent' ? pool.slice(start, start + PAGE_SIZE) : pool;
@@ -1010,8 +988,8 @@ export class BridgeDaemon {
       const row = this.reg.getSession(f.sessionId);
       return {
         sessionId: f.sessionId,
-        label: this.labelFor(f.sessionId, row, f),
-        ago: ago(this.now() - this.lastTalkAt(f)),
+        label: this.catalog.labelFor(f.sessionId, row, f),
+        ago: ago(this.now() - this.catalog.lastTalkAt(f)),
         status: row ? this.statusText(row) : this.procStatus(f.sessionId),
         isCurrent: f.sessionId === cur,
         watched: watching.has(f.sessionId),
@@ -1019,91 +997,6 @@ export class BridgeDaemon {
       };
     });
     return sessionListCard({ kind, items, page: kind === 'recent' ? page : 0, hasMore: kind === 'recent' && pool.length > start + PAGE_SIZE });
-  }
-
-  // 最近会话里出现过的真实项目目录（新会话选目录用）
-  private recentDirs(): string[] {
-    const dirs: string[] = [];
-    for (const f of this.scanTranscripts().slice(0, RECENT_MAX)) {
-      const row = this.reg.getSession(f.sessionId);
-      const cwd = row && row.projectDir !== path.dirname(row.transcriptPath) ? row.projectDir : extractCwd(f.transcriptPath);
-      if (cwd && !dirs.includes(cwd) && fs.existsSync(cwd)) dirs.push(cwd);
-      if (dirs.length >= 10) break;
-    }
-    return dirs;
-  }
-
-  // 所有会话转录（只看项目目录下一层，子代理转录在更深的目录里），按修改时间倒序
-  private scanTranscripts(): TranscriptFile[] {
-    const out: TranscriptFile[] = [];
-    let projs: string[] = [];
-    try { projs = fs.readdirSync(this.cfg.projectsDir); } catch { return out; }
-    for (const p of projs) {
-      const abs = path.join(this.cfg.projectsDir, p);
-      let names: string[] = [];
-      try { names = fs.readdirSync(abs); } catch { continue; }
-      for (const n of names) {
-        if (!n.endsWith('.jsonl')) continue;
-        const tp = path.join(abs, n);
-        try { out.push({ sessionId: n.slice(0, -6), transcriptPath: tp, mtimeMs: fs.statSync(tp).mtimeMs }); } catch { /* 刚删 */ }
-      }
-    }
-    return out.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  }
-
-  // 最后一次对话的时间（读转录尾部，按文件修改时间缓存）；读不到就退回文件修改时间
-  private lastTalkAt(f: TranscriptFile): number {
-    const c = this.turnAtCache.get(f.transcriptPath);
-    if (c && c.mtimeMs === f.mtimeMs) return c.at;
-    const at = Math.min(lastTurnAt(f.transcriptPath) ?? f.mtimeMs, f.mtimeMs);
-    this.turnAtCache.set(f.transcriptPath, { mtimeMs: f.mtimeMs, at });
-    return at;
-  }
-
-  private deskIndex(): Map<string, string> {
-    if (!this.deskCache || this.now() - this.deskCache.at > DESK_INDEX_TTL_MS) {
-      this.deskCache = { at: this.now(), index: this.desktop.desktopIndex() };
-    }
-    return this.deskCache.index;
-  }
-
-  // 标题优先级：桌面 App 标题 > 已登记标题 > 转录摘要 / 首条提问；都没有说明是空白会话
-  private titleOf(f: TranscriptFile): string | null {
-    const desk = this.deskIndex().get(f.sessionId);
-    if (desk) return desk;
-    const row = this.reg.getSession(f.sessionId);
-    if (row && !isBadTitle(row.title)) return row.title;
-    return this.extractTitle(f.transcriptPath);
-  }
-
-  private labelFor(id: string, row?: SessionRow, f?: TranscriptFile): string {
-    const { title, proj } = this.labelParts(id, row, f);
-    return proj ? `[${proj}] ${oneLine(title, 40)}` : oneLine(title, 40);
-  }
-
-  // 话题标题：事情放最前面，项目名放后面（话题列表会截断，前缀会把要紧的部分挤掉）
-  private topicTitle(id: string): string {
-    const { title, proj } = this.labelParts(id, this.reg.getSession(id));
-    return proj ? `${oneLine(title, 30)} · ${proj}` : oneLine(title, 30);
-  }
-
-  private labelParts(id: string, row?: SessionRow, f?: TranscriptFile): { title: string; proj: string } {
-    const title = this.deskIndex().get(id)
-      ?? (row && !isBadTitle(row.title) ? row.title : null)
-      ?? (f ? this.titleOf(f) : null)
-      ?? PLACEHOLDER_TITLE;
-    let proj = '';
-    if (row && row.projectDir !== path.dirname(row.transcriptPath)) proj = path.basename(row.projectDir);
-    else {
-      const tp = row?.transcriptPath ?? f?.transcriptPath;
-      const cwd = tp ? extractCwd(tp) : null;
-      proj = cwd ? path.basename(cwd) : (tp ? path.basename(path.dirname(tp)).split('-').filter(Boolean).pop() ?? '' : '');
-    }
-    return { title, proj };
-  }
-
-  private label(id: string): string {
-    return this.labelFor(id, this.reg.getSession(id));
   }
 
   private statusText(row: SessionRow): string {
@@ -1160,7 +1053,7 @@ export class BridgeDaemon {
   // 会话相关的输出：单聊里顶部灰色标出是哪个会话（多个会话混在一起才分得清）；话题里不用标
   private out(sessionId: string, md: string): void {
     const to = this.to(sessionId);
-    const body = to === this.cfg.ownerOpenId ? `<font color='grey'>${this.label(sessionId)}</font>\n${md}` : md;
+    const body = to === this.cfg.ownerOpenId ? `<font color='grey'>${this.catalog.label(sessionId)}</font>\n${md}` : md;
     // 卡片被飞书拒收（内容不合法等）时退回纯文本：宁可显示原始 Markdown，也不能让回复静默消失
     void this.feishu.sendMd(to, body).catch(e => {
       this.log(`out card rejected, falling back to text: ${(e as Error)?.message ?? e}`);
