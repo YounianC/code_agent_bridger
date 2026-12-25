@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { saveConfig, type BridgeConfig } from './config.js';
+import { parsePublicUrl, saveConfig, type BridgeConfig } from './config.js';
 import { Registry } from './db.js';
 import { threadTarget, type CardAction, type FeishuPort, type IncomingMessage } from './feishu/port.js';
 import {
@@ -9,7 +9,7 @@ import {
   sessionListCard, truncate, webLinkCard, type ChoiceOption, type SessionItem,
 } from './feishu/cards.js';
 import { parseIncoming } from './feishu/commands.js';
-import { BridgeServer } from './hooks/endpoint.js';
+import { BridgeServer, type LoginLink } from './hooks/endpoint.js';
 import {
   ARCHIVE_AFTER_MS, decideDelivery, finalCheck, livePidProbe, type Probes,
 } from './state.js';
@@ -63,6 +63,11 @@ export function transcriptDirFor(projectsDir: string, cwd: string): string {
   return path.join(projectsDir, cwd.replace(/[^a-zA-Z0-9]/g, '-'));
 }
 
+// 解析软链接后的真实路径；不存在返回 null。用 native 版本：它还会把大小写还原成磁盘上的写法，和子进程的 cwd 一致
+function realDir(p: string): string | null {
+  try { return fs.realpathSync.native(p); } catch { return null; }
+}
+
 export interface DaemonDeps {
   cfg: BridgeConfig; registry: Registry; feishu: FeishuPort; probes?: Probes;
   now?: () => number; runFn?: typeof runResume; mcpEntry: string;
@@ -70,8 +75,8 @@ export interface DaemonDeps {
   desktop?: DesktopOps;
   titleFn?: TitleFn; // 飞书新开会话的标题生成，默认调 claude haiku
   permissionCardDelayMs?: number;
-  loginLink?: () => string | null;      // 公网登录链接，飞书「网页」命令用
-  localLoginLink?: () => string | null; // 本机登录链接，bridge web-link 用
+  loginLink?: () => LoginLink;      // 公网登录链接，飞书「网页」命令用
+  localLoginLink?: () => LoginLink; // 本机登录链接，bridge web-link 用
 }
 
 export class BridgeDaemon {
@@ -97,8 +102,8 @@ export class BridgeDaemon {
   private desktop: DesktopOps;
   private titleFn: TitleFn;
   private permissionCardDelayMs: number;
-  private loginLink?: () => string | null;
-  private localLoginLink?: () => string | null;
+  private loginLink?: () => LoginLink;
+  private localLoginLink?: () => LoginLink;
   private starting = new Set<string>();                 // tryDeliver 异步准备中的会话，防并发重复启动
   private blocked = new Map<string, 'desktop-busy'>();  // 最近一次未能投递的原因（用于给飞书提示）
   private retryTimers = new Map<string, NodeJS.Timeout>();
@@ -426,7 +431,7 @@ export class BridgeDaemon {
           return;
         }
         // 会话正挂着选择/审批卡片：这一轮在等卡片结果，文字进队列会互相等死，直接当作卡片的回答
-        if (this.answerPendingWithText(row.sessionId, prompt)) return;
+        if (this.answerPendingWithText(row.sessionId, prompt, 'feishu')) return;
         await this.deliverText(row, prompt);
         return;
       }
@@ -450,9 +455,11 @@ export class BridgeDaemon {
 
   // 「网页」：发一张带一次性登录链接的卡片
   private sendWebLink(): void {
-    const link = this.cfg.publicUrl ? this.loginLink?.() ?? null : null;
+    const pub = parsePublicUrl(this.cfg.publicUrl);
+    const link = pub && 'base' in pub ? this.loginLink?.() ?? null : null;
+    if (link && typeof link !== 'string') { this.text(link.error); return; }
     if (!link) {
-      this.text('还没有配置手机网页的公网地址。\n'
+      this.text((pub && 'error' in pub ? `publicUrl 配置有误：${pub.error}。\n` : '还没有配置手机网页的公网地址。\n')
         + `在 ~/.bridge/config.json 里把 publicUrl 设成隧道地址（隧道指向 127.0.0.1:${this.cfg.webPort ?? 8748}），重启 daemon 后再发「网页」。\n`
         + '步骤见 README「手机网页」。');
       return;
@@ -879,16 +886,17 @@ export class BridgeDaemon {
 
   // 用户没点卡片而是直接发了文字：选择卡片当作自定义回答，审批卡片当作拒绝并附说明。
   // 同一会话挂着多张卡片时回答最新的一张。返回是否消费了这条文字
-  private answerPendingWithText(sessionId: string, text: string): boolean {
+  private answerPendingWithText(sessionId: string, text: string, from: MessageOrigin): boolean {
     const latest = [...this.pendingPerms.entries()].filter(([, p]) => p.sessionId === sessionId).pop();
     if (!latest) return false;
     const [requestId, p] = latest;
     const choice = p.kind === 'choice';
+    const where = from === 'web' ? '手机网页' : '飞书';
     this.resolvePermission(requestId, {
       behavior: 'deny',
       message: choice
-        ? `用户没有选择给出的选项，而是在飞书上直接回复：「${text}」。请按这个回复继续执行，不要重复询问。`
-        : `用户拒绝了这次操作，并在飞书上补充说明：「${text}」。请按说明调整后继续。`,
+        ? `用户没有选择给出的选项，而是在${where}上直接回复：「${text}」。请按这个回复继续执行，不要重复询问。`
+        : `用户拒绝了这次操作，并在${where}上补充说明：「${text}」。请按说明调整后继续。`,
     }, {
       label: 'pending card answered',
       card: resolvedCard({ title: choice ? '✍️ 已直接回答' : '✏️ 已拒绝并补充说明', ok: choice, detail: text }),
@@ -1016,7 +1024,7 @@ export class BridgeDaemon {
           this.log(`error ${sessionId.slice(0, 8)}: ${e.slice(0, 300)}`);
           const [summary, ...rest] = e.split('\n');
           this.emit({ type: 'notice', sessionId, text: `❌ ${summary}` });
-          if (web && this.pageVisible) return; // 页面在前台已经看到了
+          if (web) { this.remind(sessionId, false, e); return; }
           this.send('error card', this.feishu.sendCard(this.to(sessionId),
             errorCard({ summary: `${this.catalog.label(sessionId)}\n${summary}`, stderrTail: rest.join('\n') })));
         },
@@ -1053,11 +1061,11 @@ export class BridgeDaemon {
     return true;
   }
 
-  // 网页发起的轮次结束：页面不在前台才往飞书推一条提醒（带直达链接）
+  // 网页发起的轮次结束（跑完或出错）：页面不在前台才往飞书推一条提醒（带直达链接）
   private remind(sessionId: string, ok: boolean, text: string): void {
     if (this.pageVisible) return;
-    const link = this.cfg.publicUrl
-      ? `\n[在手机网页中打开](${this.cfg.publicUrl.replace(/\/$/, '')}/#/s/${sessionId})` : '';
+    const pub = parsePublicUrl(this.cfg.publicUrl);
+    const link = pub && 'base' in pub ? `\n[在手机网页中打开](${pub.base}/#/s/${sessionId})` : '';
     this.out(sessionId, `📱 网页发起的轮次${ok ? '已完成' : '未完成'}\n${oneLine(text || '（无文字输出）', 120)}${link}`);
   }
 
@@ -1155,16 +1163,18 @@ export class BridgeDaemon {
     await this.settled();
     if (!this.ensureRegistered(sessionId)) throw new NotFoundError('会话不存在');
     // 会话正挂着选择/审批卡片：这段文字就是回答
-    if (this.answerPendingWithText(sessionId, text)) return { status: 'answered' };
+    if (this.answerPendingWithText(sessionId, text, 'web')) return { status: 'answered' };
     return this.deliverText(this.reg.getSession(sessionId)!, text, 'web');
   }
 
   async webNewSession(projectDir: string, text: string): Promise<{ sessionId: string }> {
     if (!path.isAbsolute(projectDir)) throw new BadRequestError('项目目录必须是绝对路径');
+    // 转录目录是 claude 按解析后的 cwd 起名的，软链接（和大小写不一致的写法）要先换成真实路径，否则永远读不到转录
+    const dir = realDir(projectDir);
     let isDir = false;
-    try { isDir = fs.statSync(projectDir).isDirectory(); } catch { /* 不存在 */ }
-    if (!isDir) throw new BadRequestError('项目目录不存在');
-    return { sessionId: await this.startNewSession(projectDir, text, undefined, 'web') };
+    try { isDir = !!dir && fs.statSync(dir).isDirectory(); } catch { /* 刚被删 */ }
+    if (!dir || !isDir) throw new BadRequestError('项目目录不存在');
+    return { sessionId: await this.startNewSession(dir, text, undefined, 'web') };
   }
 
   // 只有 bridge 驱动的轮次能远程停；电脑上跑的要在电脑上停
@@ -1226,6 +1236,8 @@ export class BridgeDaemon {
 
   // 四组，同一个会话只出现在优先级最高的一组；项目筛选只作用于「置顶」和「最近」
   webListSessions(project?: string): SessionGroups {
+    // 筛选的目录可能是手动输入的软链接路径，而会话登记的是真实路径，两种写法都认
+    const dirs = project ? [project, realDir(project) ?? project] : null;
     const files = this.catalog.scan();
     const byId = new Map(files.map(f => [f.sessionId, f]));
     const procs = new Map<string, ClaudeProc[]>();
@@ -1236,7 +1248,7 @@ export class BridgeDaemon {
       for (const id of ids) {
         if (seen.has(id)) continue;
         const v = this.viewOf(id, byId.get(id), procs);
-        if (!v || (filtered && project && v.projectDir !== project)) continue;
+        if (!v || (filtered && dirs && !(v.projectDir && dirs.includes(v.projectDir)))) continue;
         seen.add(id);
         out.push(v);
       }
@@ -1248,7 +1260,7 @@ export class BridgeDaemon {
       ...this.reg.listSessions(['bridge-running']).map(s => s.sessionId),
       ...[...procs].filter(([, ps]) => ps.some(p => p.status && p.status !== 'idle')).map(([id]) => id),
     ])], false);
-    const pinned = take(this.desktop.pinnedSessionIds(), true);
+    const pinned = take(this.catalog.pinnedIds(), true);
     // 没有任何真实对话的空白会话不列出；按最后一次对话时间排序
     const recent = take(files.slice(0, RECENT_MAX).filter(f => this.catalog.titleOf(f) != null)
       .sort((a, b) => this.catalog.lastTalkAt(b) - this.catalog.lastTalkAt(a)).map(f => f.sessionId), true);

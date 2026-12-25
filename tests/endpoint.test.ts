@@ -65,3 +65,14 @@ test('GET /web/login-link rejects a foreign Host without issuing a link', async 
   expect(issued).toBe(0);
   for (const host of ['127.0.0.1:18752', 'localhost:18752', '[::1]:18752']) expect(await statusFor(host)).toBe(200);
 });
+
+test('GET /web/login-link says why when the web service is not running', async () => {
+  server = new BridgeServer({
+    onHookEvent: () => {}, onPermissionRequest: async () => ({ behavior: 'allow' }), getStatus: () => ({}),
+    getLoginLink: () => ({ error: '手机网页服务没有运行' }),
+  });
+  await server.listen(18752);
+  const r = await fetch('http://127.0.0.1:18752/web/login-link');
+  expect(r.status).toBe(503);
+  expect(await r.json()).toEqual({ error: '手机网页服务没有运行' });
+});

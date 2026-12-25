@@ -9,7 +9,7 @@ import type { SessionRow } from './types.js';
 
 export const PLACEHOLDER_TITLE = '新会话';
 export const RECENT_MAX = 80;       // 最近会话最多看多少个转录
-const DESK_INDEX_TTL_MS = 30_000;   // 桌面会话标题索引缓存
+const DESK_INDEX_TTL_MS = 30_000;   // 桌面会话标题索引、置顶列表的缓存
 
 // 合成消息（命令注入/skill 注入/系统提示）不适合做标题
 export function isSyntheticText(t: string): boolean {
@@ -30,6 +30,7 @@ export interface TranscriptFile { sessionId: string; transcriptPath: string; mti
 
 export class SessionCatalog {
   private deskCache?: { at: number; index: Map<string, string> };
+  private pinnedCache?: { at: number; ids: string[] };
   private turnAtCache = new Map<string, { mtimeMs: number; at: number }>();
   private previewCache = new Map<string, { mtimeMs: number; text: string }>();
   private cwdCache = new Map<string, string>();
@@ -73,6 +74,15 @@ export class SessionCatalog {
       this.deskCache = { at: this.d.now(), index: this.d.desktop.desktopIndex() };
     }
     return this.deskCache.index;
+  }
+
+  // 置顶会话，短时间缓存：每次都要重读全部桌面会话文件，而手机网页在有轮次运行时一两秒就刷新一次列表。
+  // 飞书的「置顶会话」是用户点一次读一次，不走这里
+  pinnedIds(): string[] {
+    if (!this.pinnedCache || this.d.now() - this.pinnedCache.at > DESK_INDEX_TTL_MS) {
+      this.pinnedCache = { at: this.d.now(), ids: this.d.desktop.pinnedSessionIds() };
+    }
+    return this.pinnedCache.ids;
   }
 
   // 标题优先级：桌面 App 标题 > 已登记标题 > 转录摘要 / 首条提问；都没有说明是空白会话

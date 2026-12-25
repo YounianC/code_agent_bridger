@@ -5,6 +5,7 @@ import path from 'node:path';
 import { BridgeDaemon, transcriptDirFor } from '../src/daemon.js';
 import { Registry } from '../src/db.js';
 import { FakeFeishu } from './helpers/fake-feishu.js';
+import type { LoginLink } from '../src/hooks/endpoint.js';
 import type { RunnerEvents, RunHandle, RunnerOpts } from '../src/runner.js';
 import { noopDesktopOps, type DesktopOps } from '../src/desktop.js';
 
@@ -53,7 +54,7 @@ const select = (id: string) => click({ action: 'switch', sessionId: id }, 'om_li
 const lastOf = (kind: string) => feishu.sent.filter(s => s.kind === kind).pop();
 const str = (x: unknown) => typeof x === 'string' ? x : JSON.stringify(x);
 
-function makeDaemon(overrides: { log?: (s: string) => void; desktop?: DesktopOps; titleFn?: (t: string) => Promise<string | null>; cfg?: Record<string, unknown>; permissionCardDelayMs?: number; loginLink?: () => string | null } = {}) {
+function makeDaemon(overrides: { log?: (s: string) => void; desktop?: DesktopOps; titleFn?: (t: string) => Promise<string | null>; cfg?: Record<string, unknown>; permissionCardDelayMs?: number; loginLink?: () => LoginLink } = {}) {
   const { cfg: cfgOverride, ...rest } = overrides;
   return new BridgeDaemon({
     cfg: {
@@ -1067,7 +1068,7 @@ test('a turn that merges Feishu and web messages is treated as Feishu-origin', a
 test('web new session leaves the Feishu current session alone and validates the directory', async () => {
   await startSession('s1', transcriptWith('x'), '/p/app');
   await select('s1');
-  const proj = path.join(dir, 'proj');
+  const proj = path.join(fs.realpathSync(dir), 'proj'); // macOS 的临时目录本身就在软链接下面
   fs.mkdirSync(proj);
   await tick();
   const before = feishu.sent.length;
@@ -1304,4 +1305,105 @@ test('「网页」 replies with a one-time login card; without publicUrl it expl
   await msg('/web');
   expect(str(lastOf('card')!.content)).toContain('https://b.example.com/#/login?t=abc');
   expect(runs.length).toBe(0); // 不会被当成发给会话的消息
+});
+
+test('a web session started through a symlinked directory behaves like one started with the real path', async () => {
+  const real = path.join(fs.realpathSync(dir), 'Real');
+  const link = path.join(dir, 'link');
+  fs.mkdirSync(real);
+  fs.symlinkSync(real, link);
+  const { sessionId } = await daemon.webNewSession(link, '新任务');
+  expect(runs[0].projectDir).toBe(real);
+  // claude 按解析后的 cwd 给转录目录起名
+  const tp = path.join(transcriptDirFor(path.join(dir, 'projects'), real), `${sessionId}.jsonl`);
+  fs.mkdirSync(path.dirname(tp), { recursive: true });
+  fs.writeFileSync(tp, [userLine('新任务', { cwd: real }), asstLine('好的')].join('\n') + '\n');
+  expect(daemon.webHistory(sessionId, {}).items.map(i => i.kind)).toEqual(['user', 'assistant']);
+  runs[0].handle.finish();
+  await tick();
+  // 页面按用户输入的软链接路径筛选，也要能看到这个会话
+  for (const project of [link, real]) expect(daemon.webListSessions(project).recent.map(s => s.id)).toEqual([sessionId]);
+
+  fs.symlinkSync(path.join(dir, 'gone'), path.join(dir, 'broken'));
+  await expect(daemon.webNewSession(path.join(dir, 'broken'), 'a')).rejects.toThrow('不存在');
+});
+
+test('a failed web-origin turn sends the reminder with the direct link when the page is not in the foreground', async () => {
+  daemon = makeDaemon({ cfg: { publicUrl: 'https://b.example.com/' } });
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  await daemon.webSend('s1', '继续');
+  runs[0].ev.onError('claude 退出码 1\nboom: no such model');
+  await tick();
+  expect(feishu.sent.map(s => s.kind)).toEqual(['md']); // 只有提醒，没有错误卡片
+  const md = str(lastOf('md')!.content);
+  expect(md).toContain('网页发起的轮次未完成');
+  expect(md).toContain('claude 退出码 1 boom: no such model');
+  expect(md).toContain('https://b.example.com/#/s/s1');
+
+  daemon.setPageVisible(true);
+  runs[0].ev.onError('又错了');
+  await tick();
+  expect(feishu.sent.length).toBe(1); // 页面在前台已经看到了
+});
+
+test('a failed Feishu-origin turn still sends the error card', async () => {
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  await select('s1');
+  await msg('继续');
+  runs[0].ev.onError('claude 退出码 1\nboom');
+  await tick();
+  expect(str(lastOf('card')!.content)).toContain('轮次失败');
+});
+
+test('a typed answer tells the agent where it came from', async () => {
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  await select('s1');
+  const choice = { questions: [{ question: '用哪个？', options: [{ label: 'A' }] }] };
+  const ask = async (toolName: string, input: unknown, answer: () => Promise<unknown>) => {
+    const p = daemon.handlePermissionRequest({ sessionId: 's1', toolName, input });
+    await tick();
+    await answer();
+    return (await p).message!;
+  };
+  for (const [tool, input] of [['AskUserQuestion', choice], ['Bash', { command: 'ls' }]] as const) {
+    const web = await ask(tool, input, () => daemon.webSend('s1', '都不要'));
+    expect(web).toContain('在手机网页上');
+    expect(web).not.toContain('飞书');
+    expect(await ask(tool, input, () => msg('都不要'))).toContain('在飞书上');
+  }
+});
+
+test('「网页」 says so when the web service is down or publicUrl is malformed, and sends no link', async () => {
+  daemon = makeDaemon({ cfg: { publicUrl: 'https://b.example.com' }, loginLink: () => ({ error: '手机网页服务没有运行：端口被占用' }) });
+  await msg('网页');
+  expect(str(lastOf('text')!.content)).toContain('手机网页服务没有运行：端口被占用');
+  daemon = makeDaemon({ cfg: { publicUrl: 'b.example.com' }, loginLink: () => 'b.example.com/#/login?t=abc' });
+  await msg('网页');
+  expect(str(lastOf('text')!.content)).toContain('publicUrl 配置有误');
+  expect(str(lastOf('text')!.content)).toContain('b.example.com');
+  expect(feishu.sent.some(s => s.kind === 'card')).toBe(false);
+  // 提醒里的直达链接同理：地址无效就不带
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  await daemon.webSend('s1', '继续');
+  runs[0].handle.finish();
+  await tick();
+  expect(str(lastOf('md')!.content)).toContain('网页发起的轮次已完成');
+  expect(str(lastOf('md')!.content)).not.toContain('#/s/');
+});
+
+test('the web list caches pinned sessions briefly; the Feishu pinned list always reads them fresh', async () => {
+  let pinned = ['a1']; let reads = 0;
+  daemon = makeDaemon({ desktop: { ...noopDesktopOps, pinnedSessionIds: () => { reads++; return pinned; } } });
+  transcript('a1', [userLine('任务A', { cwd: '/w/alpha' }), asstLine('A')], '-w-alpha');
+  transcript('b1', [userLine('任务B', { cwd: '/w/beta' }), asstLine('B')], '-w-beta');
+  const webPinned = () => daemon.webListSessions().pinned.map(s => s.id);
+  expect(webPinned()).toEqual(['a1']);
+  pinned = ['b1'];
+  clock.t += 29_000;
+  expect(webPinned()).toEqual(['a1']);
+  expect(reads).toBe(1);
+  await click({ action: 'pinned' });
+  expect(str(lastOf('update')!.content)).toContain('任务B');
+  clock.t += 2_000;
+  expect(webPinned()).toEqual(['b1']);
 });

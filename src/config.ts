@@ -30,6 +30,19 @@ export function defaultsFor(bridgeDir: string) {
   };
 }
 
+// publicUrl 的解析结果：没配置是 null；写错了给出原因，由调用方提示（不能悄悄当成没配置）
+export type PublicUrl = { base: string; host: string } | { error: string } | null;
+
+export function parsePublicUrl(raw: unknown): PublicUrl {
+  if (raw == null || raw === '') return null;
+  if (typeof raw !== 'string') return { error: `publicUrl 必须是字符串，现在是 ${JSON.stringify(raw)}` };
+  let u: URL | null = null;
+  try { u = new URL(raw); } catch { /* 下面统一提示 */ }
+  if (!u || !/^https?:$/.test(u.protocol)) return { error: `publicUrl「${raw}」不是完整的网址，要以 https:// 开头，如 https://bridge.example.com` };
+  if (u.pathname !== '/' || u.search || u.hash) return { error: `publicUrl「${raw}」只能写到域名，后面不能带路径或参数` };
+  return { base: u.href.replace(/\/$/, ''), host: u.host };
+}
+
 const file = (dir: string) => path.join(dir, 'config.json');
 
 export function loadConfig(bridgeDir = path.join(os.homedir(), '.bridge')): BridgeConfig {

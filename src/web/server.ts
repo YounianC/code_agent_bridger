@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
+import { parsePublicUrl } from '../config.js';
 import { DEVICE_MAX_AGE_S, type WebAuth } from './auth.js';
 import { BadRequestError, NotFoundError, type PermissionAnswer, type WebBackend, type WebEvent } from './backend.js';
 
@@ -17,7 +18,7 @@ const MIME: Record<string, string> = {
   '.webmanifest': 'application/manifest+json',
 };
 const SECURITY_HEADERS = {
-  'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
+  'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
 };
@@ -37,6 +38,7 @@ export function vendorFiles(root: string): Record<string, string> {
 }
 
 class TooLargeError extends Error {}
+class AbortedError extends Error {} // 客户端没传完请求体就断开了
 
 function decodeSegment(s: string): string {
   try { return decodeURIComponent(s); } catch { throw new BadRequestError('路径编码不合法'); }
@@ -51,6 +53,7 @@ function parseCookies(header: string | undefined): Record<string, string> {
   return out;
 }
 
+// 请求体必须是 JSON 对象；空的当作 {}
 function readJson(req: http.IncomingMessage): Promise<any> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []; let size = 0;
@@ -62,13 +65,21 @@ function readJson(req: http.IncomingMessage): Promise<any> {
     });
     req.on('end', () => {
       const data = Buffer.concat(chunks).toString('utf8'); // 整体解码，避免多字节字符被分块切坏
-      try { resolve(data ? JSON.parse(data) : {}); } catch { reject(new BadRequestError('不是合法的 JSON')); }
+      let body: unknown;
+      try { body = data ? JSON.parse(data) : {}; } catch { return reject(new BadRequestError('不是合法的 JSON')); }
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) return reject(new BadRequestError('请求体必须是 JSON 对象'));
+      resolve(body);
     });
-    req.on('error', reject);
+    req.on('error', () => reject(new AbortedError()));
   });
 }
 
+function checkLength(s: string): void {
+  if (s.length > MAX_TEXT) throw new BadRequestError('消息过长');
+}
+
 function parseAnswer(body: any): PermissionAnswer | null {
+  for (const s of [body?.choice, body?.message]) if (typeof s === 'string') checkLength(s);
   if (typeof body?.choice === 'string' && body.choice.trim()) return { choice: body.choice };
   if (body?.decision === 'allow' || body?.decision === 'deny') {
     return { decision: body.decision, ...(typeof body.message === 'string' && body.message.trim() ? { message: body.message } : {}) };
@@ -78,7 +89,7 @@ function parseAnswer(body: any): PermissionAnswer | null {
 
 function requireText(body: any): string {
   if (typeof body?.text !== 'string' || !body.text.trim()) throw new BadRequestError('消息不能为空');
-  if (body.text.length > MAX_TEXT) throw new BadRequestError('消息过长');
+  checkLength(body.text);
   return body.text.trim();
 }
 
@@ -94,14 +105,21 @@ export class WebServer {
 
   constructor(private o: WebServerOpts) {
     this.staticDir = path.resolve(o.staticDir);
-    try { if (o.publicUrl) this.publicHost = new URL(o.publicUrl).host; } catch { /* 配置有误：只允许本机访问 */ }
+    const pub = parsePublicUrl(o.publicUrl);
+    if (pub && 'host' in pub) this.publicHost = pub.host;
+    else if (pub) o.log?.(`⚠️ ${pub.error}。改好之前经隧道的请求都会返回 403，只有本机能访问手机网页`);
     this.unsubscribe = o.backend.subscribe(ev => this.broadcast(ev));
     this.server = http.createServer((req, res) => {
-      this.handle(req, res).catch(e => {
+      const ctx = { authed: false };
+      this.handle(req, res, ctx).catch(e => {
+        if (e instanceof AbortedError) return; // 连接已经断了，不用回；也不记日志，公网上谁都能反复触发
         if (e instanceof TooLargeError) return this.json(res, 413, { error: 'too large' });
         if (e instanceof NotFoundError) return this.json(res, 404, { error: e.message || 'not found' });
         if (e instanceof BadRequestError) return this.json(res, 400, { error: e.message || 'bad request' });
-        this.o.log?.(`web error ${req.method} ${req.url}: ${(e as Error)?.stack ?? e}`);
+        // 日志不轮转：没登录的请求只记一行，不带调用栈和请求内容，免得被人从公网灌大
+        this.o.log?.(ctx.authed
+          ? `web error ${req.method} ${req.url}: ${(e as Error)?.stack ?? e}`
+          : `web error before login: ${String((e as Error)?.message ?? e).split('\n')[0]}`);
         if (!res.headersSent) this.json(res, 500, { error: 'internal error' });
         else res.end();
       });
@@ -182,10 +200,11 @@ export class WebServer {
     this.recompute();
   }
 
-  private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  private async handle(req: http.IncomingMessage, res: http.ServerResponse, ctx: { authed: boolean }): Promise<void> {
     const host = req.headers.host ?? '';
     if (!this.allowedHost(host)) return this.json(res, 403, { error: 'forbidden host' }); // 防 DNS 重绑定
-    const url = new URL(req.url ?? '/', 'http://local');
+    let url: URL;
+    try { url = new URL(req.url ?? '/', 'http://local'); } catch { throw new BadRequestError('请求地址不合法'); } // 如 //
     const p = url.pathname;
     const method = req.method ?? 'GET';
 
@@ -195,14 +214,16 @@ export class WebServer {
     }
     if (method !== 'GET' && method !== 'POST') return this.json(res, 405, { error: 'method not allowed' });
 
-    let body: any = {};
     if (method === 'POST') {
       let originHost = '';
       try { originHost = new URL(String(req.headers.origin)).host; } catch { /* 缺失或非法 */ }
       if (!this.allowedHost(originHost)) return this.json(res, 403, { error: 'bad origin' });
-      if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) return this.json(res, 415, { error: 'json only' });
-      body = await readJson(req);
     }
+    // 请求体只在确认身份之后读；登录接口例外，靠大小上限兜着
+    const readBody = async (): Promise<any> => {
+      if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) { this.json(res, 415, { error: 'json only' }); return null; }
+      return readJson(req);
+    };
 
     const cookie = parseCookies(req.headers.cookie)[COOKIE];
     const ua = String(req.headers['user-agent'] ?? '未知设备');
@@ -211,14 +232,18 @@ export class WebServer {
     const b = this.o.backend;
 
     if (method === 'POST' && p === '/api/login') {
-      const r = auth.login(String(body.token ?? ''), ua);
+      const body = await readBody();
+      if (!body) return;
+      const r = auth.login(typeof body.token === 'string' ? body.token : '', ua, this.isLocal(host));
       if (!r.ok) return this.json(res, r.reason === 'locked' ? 429 : 401, { error: r.reason });
+      ctx.authed = true;
       res.setHeader('Set-Cookie', `${COOKIE}=${r.cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${DEVICE_MAX_AGE_S}${secure}`);
       this.o.log?.(`web login: ${ua}`);
       b.onDeviceLogin(ua);
       return this.json(res, 200, { ok: true });
     }
     if (!auth.verify(cookie)) return this.json(res, 401, { error: 'unauthorized' });
+    ctx.authed = true;
     // 每次请求都重发 Cookie：浏览器里的 30 天也跟着顺延，和服务端的滑动过期一致（登出接口随后会覆盖成清除）
     res.setHeader('Set-Cookie', `${COOKIE}=${cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${DEVICE_MAX_AGE_S}${secure}`);
 
@@ -246,6 +271,10 @@ export class WebServer {
       return this.json(res, 404, { error: 'not found' });
     }
 
+    const body = await readBody();
+    if (!body) return;
+    // 等请求体的时候设备可能已被注销，再确认一次：否则被注销的设备能靠事先挂着的请求继续操作
+    if (!auth.verify(cookie)) { res.removeHeader('Set-Cookie'); return this.json(res, 401, { error: 'unauthorized' }); }
     const clear = `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure}`;
     if (p === '/api/logout') {
       auth.logout(cookie!);

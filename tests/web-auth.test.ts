@@ -70,3 +70,26 @@ test('logout removes one device, logoutAll removes all; devices marks the curren
   auth.logoutAll();
   expect(auth.verify(b)).toBe(false);
 });
+
+test('a local-only token logs in from this machine only; elsewhere it is just an invalid token', () => {
+  const ok1 = auth.issueLoginToken({ localOnly: true });
+  ok(auth.login(ok1, 'Mac', true));
+  const t = auth.issueLoginToken({ localOnly: true });
+  expect(auth.login(t, 'x', false)).toEqual({ ok: false, reason: 'invalid' });
+  expect(auth.login(t, 'x', true)).toEqual({ ok: false, reason: 'invalid' }); // 和用过的令牌一样作废
+  expect(auth.login(auth.issueLoginToken({ localOnly: true }), 'x')).toEqual({ ok: false, reason: 'invalid' }); // 没说明来源就不当本机
+  for (let i = 0; i < 7; i++) auth.login(auth.issueLoginToken({ localOnly: true }), 'x', false);
+  expect(auth.login(auth.issueLoginToken(), 'x')).toEqual({ ok: false, reason: 'locked' }); // 同样计入失败次数
+});
+
+test('local-only tokens never push a Feishu-issued token out of the pool; each kind keeps at most 5', () => {
+  const feishu = auth.issueLoginToken();
+  const local = Array.from({ length: 6 }, () => auth.issueLoginToken({ localOnly: true }));
+  ok(auth.login(feishu, 'iPhone'));
+  expect(auth.login(local[0], 'Mac', true)).toEqual({ ok: false, reason: 'invalid' });
+  ok(auth.login(local[1], 'Mac', true));
+});
+
+test('login tokens are 256-bit hex: no characters that Feishu markdown treats as emphasis', () => {
+  expect(auth.issueLoginToken()).toMatch(/^[0-9a-f]{64}$/);
+});

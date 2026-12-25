@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Registry } from '../src/db.js';
@@ -15,6 +16,7 @@ const view: SessionView = {
 
 let server: WebServer, auth: WebAuth, port: number, calls: any[], visible: boolean[], listeners: Set<(ev: WebEvent) => void>;
 let answerOk = true;
+let logs: string[] = [];
 
 function fakeBackend(): WebBackend {
   return {
@@ -72,11 +74,11 @@ beforeEach(async () => {
   fs.writeFileSync(path.join(dir, 'web', 'index.html'), '<!doctype html><title>Bridge</title>');
   fs.writeFileSync(path.join(dir, 'secret.txt'), 'top secret');
   fs.writeFileSync(path.join(dir, 'lib.js'), 'export const x = 1;');
-  calls = []; visible = []; listeners = new Set(); answerOk = true;
+  calls = []; visible = []; listeners = new Set(); answerOk = true; logs = [];
   auth = new WebAuth(new Registry(path.join(dir, 'db.sqlite')));
   server = new WebServer({
     backend: fakeBackend(), auth, publicUrl: 'https://bridge.example.com',
-    staticDir: path.join(dir, 'web'), vendor: { '/vendor/lib.js': path.join(dir, 'lib.js') }, heartbeatMs: 20,
+    staticDir: path.join(dir, 'web'), vendor: { '/vendor/lib.js': path.join(dir, 'lib.js') }, heartbeatMs: 20, log: s => logs.push(s),
   });
   port = await server.listen(0);
 });
@@ -86,7 +88,8 @@ test('static files are public with security headers; the API needs a login', asy
   const page = await call('GET', '/');
   expect(page.status).toBe(200);
   expect(page.text).toContain('<title>Bridge</title>');
-  expect(page.headers['content-security-policy']).toContain("default-src 'self'");
+  expect(page.headers['content-security-policy']).toBe(
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
   expect(page.headers['x-content-type-options']).toBe('nosniff');
   expect((await call('GET', '/vendor/lib.js')).text).toContain('export const x');
   expect((await call('GET', '/..%2fsecret.txt')).status).toBe(404);
@@ -241,4 +244,125 @@ test('a malformed percent-escape in a path is a 400', async () => {
   expect((await call('GET', '/api/sessions/%E0%A4%A/history', { cookie })).status).toBe(400);
   expect((await call('POST', '/api/sessions/%E0%A4%A/stop', { cookie, body: {} })).status).toBe(400);
   expect((await call('POST', '/api/permissions/%E0%A4%A', { cookie, body: { decision: 'allow' } })).status).toBe(400);
+});
+
+// ---- 未登录就能碰到的路径 ----
+
+test('a JSON body that is not an object is a 400, with or without a login, and logs nothing', async () => {
+  const { cookie } = await login();
+  logs = [];
+  for (const body of [null, 1, 'x', true, []]) {
+    expect((await call('POST', '/api/login', { body })).status).toBe(400);
+    expect((await call('POST', '/api/visibility', { cookie, body })).status).toBe(400);
+  }
+  expect((await call('POST', '/api/login', { body: { token: { toString: 1 } } })).status).toBe(401);
+  expect(logs).toEqual([]);
+});
+
+test('an unparseable request target is a 400 and logs nothing', async () => {
+  expect((await call('GET', '//')).status).toBe(400);
+  expect((await call('POST', '//', { body: {} })).status).toBe(400);
+  expect(logs).toEqual([]);
+});
+
+test('without a login every API route answers 401 before looking at the body; login keeps its size limit', async () => {
+  const big = { text: 'x'.repeat(1_200_000) };
+  for (const p of ['/api/sessions/x/messages', '/api/sessions', '/api/visibility', '/api/logout-all', '/api/permissions/r1']) {
+    expect((await call('POST', p, { body: big })).status).toBe(401);
+    expect((await call('POST', p, { body: null })).status).toBe(401);
+  }
+  expect((await call('POST', '/api/sessions/x/messages')).status).toBe(401); // 连 Content-Type 都没有
+  expect((await call('POST', '/api/login', { body: big })).status).toBe(413);
+  expect(logs).toEqual([]);
+});
+
+test('an unauthenticated request is answered 401 even if its body never arrives', async () => {
+  const status = await new Promise<string>((resolve, reject) => {
+    const s = net.connect(port, '127.0.0.1', () => s.write(
+      `POST /api/sessions/x/messages HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\n`
+      + 'Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{"te'));
+    const timer = setTimeout(() => { s.destroy(); reject(new Error('no response')); }, 1000);
+    s.on('data', d => { clearTimeout(timer); s.destroy(); resolve(String(d).split('\r\n')[0]); });
+    s.on('error', reject);
+  });
+  expect(status).toBe('HTTP/1.1 401 Unauthorized');
+});
+
+test('an upload cut off halfway is not logged, before or after login', async () => {
+  const { cookie } = await login();
+  logs = [];
+  for (const p of ['/api/login', '/api/sessions/s1/messages']) {
+    await new Promise<void>((resolve, reject) => {
+      const s = net.connect(port, '127.0.0.1', () => {
+        s.write(`POST ${p} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nCookie: ${cookie}\r\n`
+          + 'Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{"te');
+        setTimeout(() => { s.destroy(); resolve(); }, 30);
+      });
+      s.on('error', reject);
+    });
+  }
+  await tick();
+  expect(logs).toEqual([]);
+  expect(calls.some(c => c[0] === 'sendMessage')).toBe(false);
+});
+
+test('an internal failure logs a stack only for logged-in requests', async () => {
+  const { cookie } = await login();
+  logs = [];
+  const verify = auth.verify.bind(auth);
+  auth.verify = () => { throw new Error('db is locked'); };
+  expect((await call('GET', '/api/sessions?x=attacker-controlled')).status).toBe(500);
+  expect(logs.length).toBe(1);
+  expect(logs[0]).toContain('db is locked');
+  expect(logs[0]).not.toMatch(/\n|attacker-controlled/);
+  auth.verify = verify;
+  auth.devices = () => { throw new Error('boom'); };
+  expect((await call('GET', '/api/devices', { cookie })).status).toBe(500);
+  expect(logs[1]).toMatch(/boom\n\s+at /);
+});
+
+test('a local-only token is refused through the public host and accepted on a loopback host', async () => {
+  const viaTunnel = { host: 'bridge.example.com', origin: 'https://bridge.example.com' };
+  const refused = await call('POST', '/api/login', { body: { token: auth.issueLoginToken({ localOnly: true }) }, ...viaTunnel });
+  expect([refused.status, refused.json]).toEqual([401, { error: 'invalid' }]);
+  expect(refused.headers['set-cookie']).toBeUndefined();
+  for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]) {
+    expect((await call('POST', '/api/login', { body: { token: auth.issueLoginToken({ localOnly: true }) }, host })).status).toBe(200);
+  }
+});
+
+test('permission and choice answers share the message length limit', async () => {
+  const { cookie } = await login();
+  const long = 'x'.repeat(20_001);
+  expect((await call('POST', '/api/permissions/r1', { cookie, body: { decision: 'deny', message: long } })).status).toBe(400);
+  expect((await call('POST', '/api/permissions/r1', { cookie, body: { choice: long } })).status).toBe(400);
+  expect(calls.some(c => c[0] === 'answer')).toBe(false);
+  expect((await call('POST', '/api/permissions/r1', { cookie, body: { decision: 'deny', message: long.slice(1) } })).status).toBe(200);
+});
+
+test('a malformed publicUrl is reported at startup instead of silently allowing local access only', () => {
+  const make = (publicUrl: string) => new WebServer({ backend: fakeBackend(), auth, publicUrl, staticDir: '/x', vendor: {}, log: s => logs.push(s) });
+  void make('bridge.example.com').close();
+  expect(logs.length).toBe(1);
+  expect(logs[0]).toContain('publicUrl');
+  expect(logs[0]).toContain('bridge.example.com');
+  logs = [];
+  void make('https://bridge.example.com/').close();
+  void make('').close();
+  expect(logs).toEqual([]);
+});
+
+test('a device logged out while its request body is still arriving is refused', async () => {
+  const { cookie } = await login();
+  const status = await new Promise<number>((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port, method: 'POST', path: '/api/sessions/s1/messages',
+      headers: { cookie, 'content-type': 'application/json', origin: `http://127.0.0.1:${port}` },
+    }, res => { res.resume(); res.on('end', () => resolve(res.statusCode!)); });
+    req.on('error', reject);
+    req.write('{"text":');
+    setTimeout(() => { auth.logoutAll(); req.end('"继续"}'); }, 30);
+  });
+  expect(status).toBe(401);
+  expect(calls.some(c => c[0] === 'sendMessage')).toBe(false);
 });

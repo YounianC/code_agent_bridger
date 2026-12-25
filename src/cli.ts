@@ -5,12 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, saveConfig } from './config.js';
+import { loadConfig, parsePublicUrl, saveConfig } from './config.js';
 import { Registry } from './db.js';
 import { BridgeDaemon } from './daemon.js';
 import { FeishuClient } from './feishu/client.js';
 import { mergeHooks } from './install-hooks.js';
 import { WebAuth } from './web/auth.js';
+import { loginLinks } from './web/login-link.js';
 import { WebServer, vendorFiles } from './web/server.js';
 
 const bridgeDir = path.join(os.homedir(), '.bridge');
@@ -59,14 +60,15 @@ async function start() {
   };
   const registry = new Registry(path.join(bridgeDir, 'bridge.db'));
   const auth = new WebAuth(registry);
-  const loginPath = () => `/#/login?t=${auth.issueLoginToken()}`;
+  let webDown: string | null = '还在启动，稍后再试'; // 监听成功后清空；失败则换成原因
+  const links = loginLinks({ auth, publicUrl: cfg.publicUrl, webPort: cfg.webPort, down: () => webDown });
   const daemon = new BridgeDaemon({
     cfg, registry,
     feishu: new FeishuClient(cfg),
     mcpEntry: path.join(here, 'permission-mcp.js'),
     log,
-    loginLink: () => (cfg.publicUrl ? cfg.publicUrl.replace(/\/$/, '') + loginPath() : null),
-    localLoginLink: () => `http://127.0.0.1:${cfg.webPort}${loginPath()}`,
+    loginLink: links.publicLink,
+    localLoginLink: links.localLink,
   });
   await daemon.start();
   log(`bridged 已启动，端口 ${cfg.port}`);
@@ -76,9 +78,13 @@ async function start() {
   });
   try {
     await web.listen(cfg.webPort);
-    log(`手机网页服务已启动：127.0.0.1:${cfg.webPort}${cfg.publicUrl ? `，公网地址 ${cfg.publicUrl}` : '（还没配置 publicUrl）'}`);
+    webDown = null;
+    const pub = parsePublicUrl(cfg.publicUrl);
+    const where = !pub ? '（还没配置 publicUrl）' : 'base' in pub ? `，公网地址 ${pub.base}` : '（publicUrl 配置有误，只能在本机访问）';
+    log(`手机网页服务已启动：127.0.0.1:${cfg.webPort}${where}`);
   } catch (e) {
     // 端口被占用等：不影响飞书功能
+    webDown = `启动失败：${(e as Error)?.message ?? e}`;
     log(`手机网页服务启动失败，已跳过：${(e as Error)?.message ?? e}`);
   }
   if (!cfg.ownerOpenId) log(`尚未配对：在飞书单聊里给机器人发送配对码 ${cfg.pairingCode ?? '（缺失，请重新运行 bridge setup）'}`);
@@ -106,9 +112,10 @@ async function webLink() {
   const cfg = loadConfig(bridgeDir);
   try {
     const res = await fetch(`http://127.0.0.1:${cfg.port}/web/login-link`);
+    if (res.status === 503) { console.log(((await res.json()) as { error: string }).error); return; }
     if (!res.ok) { console.log('daemon 没有提供登录链接（版本过旧？）'); return; }
     console.log(((await res.json()) as { url: string }).url);
-    console.log('链接 5 分钟内有效，只能使用一次。只能在这台 Mac 上打开。');
+    console.log('链接 5 分钟内有效，只能使用一次。只在这台 Mac 上有效，换成公网地址不能登录。');
   } catch { console.log('daemon 未运行'); }
 }
 
