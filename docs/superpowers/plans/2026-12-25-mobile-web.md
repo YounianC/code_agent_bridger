@@ -2174,6 +2174,17 @@ test('web history returns transcript items plus queued messages; unknown session
   expect(daemon.webGetSession('nope')).toBeNull();
 });
 
+test('web history carries the restart notice on the first page only', async () => {
+  const tp = transcript('s1', [userLine('a'), asstLine('b')]);
+  await startSession('s1', tp, '/p/app');
+  expect(daemon.webHistory('s1', {}).notices).toEqual([]);
+  reg.updateSession('s1', { state: 'bridge-running' });
+  await daemon.recover();
+  const h = daemon.webHistory('s1', {});
+  expect(h.notices).toEqual(['⚠️ daemon 重启，上一轮已中断，可重发消息']);
+  expect(daemon.webHistory('s1', { after: h.endCursor }).notices).toEqual([]);
+});
+
 test('a new device login is announced in Feishu; webBackend exposes the web operations', async () => {
   daemon.onDeviceLogin('Mozilla/5.0 (iPhone)');
   await tick();
@@ -2336,7 +2347,12 @@ import {
   webHistory(sessionId: string, q: { before?: number; after?: number }): HistoryResponse {
     if (!this.ensureRegistered(sessionId)) throw new NotFoundError('会话不存在');
     const row = this.reg.getSession(sessionId)!;
-    return { ...readHistory(row.transcriptPath, q), queued: this.reg.queuedTexts(sessionId), session: this.viewOf(sessionId)! };
+    // 系统提示只跟首屏走：增量和往前翻页不重复带
+    const notice = q.before == null && q.after == null ? this.interruptedNotice(sessionId) : null;
+    return {
+      ...readHistory(row.transcriptPath, q), queued: this.reg.queuedTexts(sessionId),
+      notices: notice ? [notice] : [], session: this.viewOf(sessionId)!,
+    };
   }
 
   // 有设备登录了手机网页：在飞书里告诉 owner，不是本人操作能及时发现
