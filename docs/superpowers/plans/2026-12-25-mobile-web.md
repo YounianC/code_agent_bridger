@@ -3324,6 +3324,7 @@ async function openChat(id) {
     const r = await api(`/api/sessions/${enc(id)}/history`);
     if (state.chat !== c) return;
     Object.assign(c, { items: r.items, startCursor: r.startCursor, endCursor: r.endCursor, queued: r.queued, session: r.session });
+    c.notices = r.notices ?? []; // 首屏带回来的系统提示（如 daemon 重启导致上一轮中断）
   } catch (e) {
     if (state.chat !== c || e.status === 401) return;
     toast(e.status === 404 ? '这个会话不存在了' : '加载失败：' + e.message);
@@ -3331,6 +3332,7 @@ async function openChat(id) {
     return;
   }
   renderChat();
+  c.notices.forEach(addNote);
   if (!state.groups) refreshList().catch(() => {});
 }
 
@@ -3774,10 +3776,12 @@ const backend: WebBackend = {
   history(id, q) {
     const s = get(id);
     const n = s.items.length;
-    if (q.after != null) return { items: s.items.slice(q.after), startCursor: q.after, endCursor: n, queued: s.queued, session: s.view };
+    if (q.after != null) return { items: s.items.slice(q.after), startCursor: q.after, endCursor: n, queued: s.queued, notices: [], session: s.view };
     const end = q.before ?? n;
     const start = Math.max(0, end - PAGE);
-    return { items: s.items.slice(start, end), startCursor: start, endCursor: end, queued: s.queued, session: s.view };
+    // 演示：s-long 首屏带一条「重启中断」提示，用来检查页面会把 notices 显示成灰字
+    const notices = q.before == null && id === 's-long' ? ['⚠️ daemon 重启，上一轮已中断，可重发消息'] : [];
+    return { items: s.items.slice(start, end), startCursor: start, endCursor: end, queued: s.queued, notices, session: s.view };
   },
   async sendMessage(id, text) {
     const s = get(id);
@@ -3852,7 +3856,7 @@ npx tsx tests/helpers/web-demo.ts
 - [ ] 点进「重构支付回调」→ 表格、引用正常渲染，表格过宽时在气泡内横向滚动。发一条消息 → 立刻出现在右侧并标「发送中」，随后出现「已完成 2 步」（可展开）和回复；运行期间顶部有「停止」按钮。运行中再发一条 → 聊天里出现一行灰色提示「会话忙碌中，已排队」，气泡标「排队中」，上一轮结束后自动执行。
 - [ ] 运行中点顶部的「停止」→ 提示已请求终止，「正在运行…」和「停止」按钮都消失。
 - [ ] 点进「手机端页面设计」（电脑上运行）→ 顶部有一行蓝色提示说明消息会排队，没有「停止」按钮。
-- [ ] 点进「梳理发布流程文档」→ 停在最底部；往上滚到顶会自动加载更早的消息，加载时正在看的位置不跳；全部加载完后顶部不再有「加载更早的消息」。
+- [ ] 点进「梳理发布流程文档」→ 停在最底部，最后有一行灰色提示「⚠️ daemon 重启，上一轮已中断，可重发消息」；往上滚到顶会自动加载更早的消息，加载时正在看的位置不跳；全部加载完后顶部不再有「加载更早的消息」。
 - [ ] 还在这个会话里：发一条消息后立刻往上翻 → 回复到达时不强制滚动，出现「有新消息 ↓」，点一下回到底部。
 - [ ] 聊天页标题下方的快捷切换条列出其他待处理和运行中的会话，点一下直接切过去。
 - [ ] 回到列表，点大标题，在弹层底部输入 `/tmp/demo-new` 点「添加」→ 大标题变成 `demo-new`，列表显示「这个项目下还没有会话」。点「＋ 新会话」→ 不用再选项目，输入开场消息点「开始」→ 进入新会话的聊天页并收到回复。把筛选切回「全部项目」后点「＋ 新会话」→ 这次要先选项目。
