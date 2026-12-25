@@ -148,7 +148,12 @@ function showLogin(token, message) {
       history.replaceState(null, '', '#/');
       route();
     } catch (e) {
-      showLogin('', e.status === 429 ? '尝试次数过多，请 10 分钟后再试' : '链接已失效或已被使用');
+      if (e.status === 401) { // 只有 401 说明链接作废了；这台设备可能本来就登录着
+        if (!await enterIfLoggedIn()) showLogin('', '链接已失效或已被使用');
+        return;
+      }
+      showLogin(token, e.status === 429 ? '尝试次数过多，请 10 分钟后再试'
+        : e.status ? `服务器出错（HTTP ${e.status}），请稍后再试` : '网络不通，请检查网络后再试');
     }
   } }, '登录此设备');
   $app.replaceChildren(h('main', { class: 'login' },
@@ -160,11 +165,25 @@ function showLogin(token, message) {
     token && h('p', { class: 'hint' }, '登录后 30 天内这台设备免登录。链接只能使用一次。')));
 }
 
+// 登录态还有效就直接进列表，返回是否进去了
+async function enterIfLoggedIn() {
+  try { await api('/api/projects'); } catch { return false; }
+  if (!onLoginPage()) return true; // 等响应的时候已经去别处了
+  history.replaceState(null, '', '#/');
+  route();
+  return true;
+}
+
 // ---- 路由 ----
 
 function route() {
   const hash = location.hash || '#/';
-  if (hash.startsWith('#/login')) return showLogin(new URLSearchParams(hash.split('?')[1] || '').get('t') || '');
+  if (hash.startsWith('#/login')) {
+    const token = new URLSearchParams(hash.split('?')[1] || '').get('t') || '';
+    showLogin(token);
+    if (!token) enterIfLoggedIn();
+    return;
+  }
   closeSheet();
   startStream();
   const m = /^#\/s\/([^/?]+)/.exec(hash);
@@ -384,12 +403,54 @@ async function answer(requestId, body) {
   scheduleListRefresh(0);
 }
 
+// ---- 发出去的消息 ----
+
+// 从发出到出现在转录之前，消息都记在这里。按会话存，离开聊天再回来还在（刷新页面就没了）。
+// 每条：state 是 sending（请求还没返回）/ sent（服务端收下了）/ failed；queued 是服务端说它还在排队
+// cursor：转录已经核对到哪里
+const outbox = new Map();
+let nextMsgId = 1;
+function outboxOf(id) {
+  if (!outbox.has(id)) outbox.set(id, { cursor: 0, msgs: [] });
+  return outbox.get(id);
+}
+function forget(box, m) {
+  box.msgs = box.msgs.filter(x => x !== m);
+  m.node?.remove();
+}
+
+// 转录里新出现的用户消息和发出的对上号，对上的就不用再记了。
+// 排队的几条会被服务端用空行合并成一条，所以按段落比对；一段只认领一条，连发两条一样的不会一起消失
+function settleLanded(box, items) {
+  for (const it of items) {
+    if (it.kind !== 'user') continue;
+    let rest = `\n\n${it.text.trim()}\n\n`;
+    const failedLast = [...box.msgs.filter(m => m.state !== 'failed'), ...box.msgs.filter(m => m.state === 'failed')];
+    for (const m of failedLast) {
+      const part = `\n\n${m.text}\n\n`;
+      if (!rest.includes(part)) continue;
+      rest = rest.replace(part, '\n\n\0\n\n');
+      if (!it.spot && m.node?.isConnected) { it.spot = m.node; m.node = null; } // 留着占位，见 appendItems
+      forget(box, m); // 标着失败的也算：其实送到了，只是响应丢了
+    }
+  }
+}
+
+// 哪些还在服务端的队列里。同样的文字从后往前认领：排在队列里的总是后发的
+function markQueued(c) {
+  const left = [...c.queued];
+  const take = m => { const i = left.lastIndexOf(m.text); if (i >= 0) left.splice(i, 1); return i >= 0; };
+  const { msgs } = outboxOf(c.id);
+  for (const m of [...msgs].reverse()) if (m.state !== 'failed') m.queued = take(m);
+  for (const m of msgs) if (m.state === 'failed' && take(m)) Object.assign(m, { state: 'sent', queued: true });
+  c.otherQueued = left; // 从飞书或别的设备发来的
+}
+
 // ---- 聊天页 ----
 
 async function openChat(id) {
   const c = {
-    id, items: [], startCursor: 0, endCursor: 0, queued: [], session: null,
-    sending: [], failed: [],             // 已发出还没落地的消息、发送失败的消息
+    id, items: [], startCursor: 0, endCursor: 0, queued: [], otherQueued: [], session: null,
     pulling: false, again: false, loadingOlder: false,
   };
   state.chat = c;
@@ -399,6 +460,18 @@ async function openChat(id) {
     if (state.chat !== c) return;
     Object.assign(c, { items: r.items, startCursor: r.startCursor, endCursor: r.endCursor, queued: r.queued, session: r.session });
     c.notices = r.notices ?? []; // 首屏带回来的系统提示（如 daemon 重启导致上一轮中断）
+    const box = outboxOf(id);
+    if (box.msgs.length) {
+      // 离开期间落地的消息：从上次核对到的位置查起
+      const since = await api(`/api/sessions/${enc(id)}/history?after=${box.cursor}`);
+      if (state.chat !== c) return;
+      settleLanded(box, since.items);
+      c.again = since.endCursor !== c.endCursor; // 两次请求之间又有新内容，画完再拉一次
+    }
+    box.cursor = c.endCursor;
+    markQueued(c);
+    // 那一轮已经结束还没落地的，不会再落地了：重新打开时以转录为准
+    if (!isBusy(c)) box.msgs = box.msgs.filter(m => m.state !== 'sent');
   } catch (e) {
     if (state.chat !== c || e.status === 401) return;
     toast(e.status === 404 ? '这个会话不存在了' : '加载失败：' + e.message);
@@ -407,11 +480,16 @@ async function openChat(id) {
   }
   renderChat();
   c.notices.forEach(addNote);
+  if (c.again) { c.again = false; pullNew(); }
   if (!state.groups) refreshList().catch(() => {});
 }
 
+const isBusy = c => ['running', 'pending'].includes(c.session.status) || c.queued.length > 0;
+
+const userNode = text => h('div', { class: 'msg user' }, h('div', { class: 'bubble' }, text));
+
 function itemNode(it) {
-  if (it.kind === 'user') return h('div', { class: 'msg user' }, h('div', { class: 'bubble' }, it.text));
+  if (it.kind === 'user') return userNode(it.text);
   if (it.kind === 'assistant') return h('div', { class: 'msg assistant' }, mdNode(it.text));
   return h('details', { class: 'tools' },
     h('summary', {}, `已完成 ${it.steps.length} 步 · ${it.steps[it.steps.length - 1]}`),
@@ -516,14 +594,25 @@ function pendingCard(p) {
 // 消息列表的尾巴：排队、发送中、发送失败的消息，待处理的请求，运行状态
 function renderTail() {
   const c = state.chat;
+  if (!$('tail')) return; // 聊天还在加载，画出来时会带上
   const s = c.session;
-  const waiting = [...c.queued.map(t => [t, '排队中']), ...c.sending.map(t => [t, '发送中'])];
-  redraw($('tail'), [waiting, c.failed, s.pending, s.status, s.driver], () => [
+  const { msgs } = outboxOf(c.id);
+  // 已经轮到处理、转录里还没有的：放进消息列表，回复会接在它后面；落地后换成转录里的那条
+  const placed = msgs.filter(m => m.state === 'sent' && !m.queued);
+  for (const m of msgs) {
+    if (!placed.includes(m)) m.node?.remove();
+    else if (!m.node?.isConnected) { m.node = userNode(m.text); $('items').append(m.node); }
+  }
+  const waiting = [
+    ...c.otherQueued.map(t => [t, '排队中']),
+    ...msgs.filter(m => m.state === 'sent' && m.queued).map(m => [m.text, '排队中']),
+    ...msgs.filter(m => m.state === 'sending').map(m => [m.text, '发送中']),
+  ];
+  const failed = msgs.filter(m => m.state === 'failed');
+  redraw($('tail'), [waiting, failed.map(m => m.id), s.pending, s.status, s.driver], () => [
     ...waiting.map(([t, tag]) => h('div', { class: 'msg user waiting' }, h('div', { class: 'bubble' }, t), h('span', { class: 'tag' }, tag))),
-    ...c.failed.map(t => h('button', { class: 'msg user failed', type: 'button', onclick: () => {
-      c.failed = c.failed.filter(x => x !== t);
-      sendText(t);
-    } }, h('div', { class: 'bubble' }, t), h('span', { class: 'tag' }, '发送失败，点一下重试'))),
+    ...failed.map(m => h('button', { class: 'msg user failed', type: 'button', onclick: () => deliver(c.id, m) },
+      h('div', { class: 'bubble' }, m.text), h('span', { class: 'tag' }, '发送失败，点一下重试'))),
     s.pending && pendingCard(s.pending),
     s.status === 'running' && h('div', { class: 'working' },
       h('span', { class: 'spinner' }), s.driver === 'desktop' ? '电脑上正在运行…' : '正在运行…'),
@@ -564,7 +653,11 @@ function appendItems(items) {
       lastNode.replaceWith(node);
     } else {
       c.items.push(it);
-      box.append(itemNode(it));
+      // 占位气泡后面只有系统提示时原地替换，气泡不跳；否则按转录的顺序接到最后
+      let after = it.spot?.nextElementSibling;
+      while (after?.classList.contains('note')) after = after.nextElementSibling;
+      if (it.spot && !after) it.spot.replaceWith(itemNode(it));
+      else { it.spot?.remove(); box.append(itemNode(it)); }
     }
   }
 }
@@ -580,9 +673,10 @@ async function pullNew() {
     if (state.chat !== c) return;
     const stick = nearBottom();
     c.endCursor = r.endCursor; c.queued = r.queued; c.session = r.session;
-    // 已经出现在转录或队列里的消息，不再显示「发送中」
-    const landed = [...r.items.filter(i => i.kind === 'user').map(i => i.text), ...r.queued];
-    c.sending = c.sending.filter(t => !landed.some(x => x.includes(t)));
+    const box = outboxOf(c.id);
+    settleLanded(box, r.items);
+    box.cursor = r.endCursor;
+    markQueued(c);
     appendItems(r.items);
     renderHead(); renderTail();
     if (stick) scrollBottom();
@@ -596,18 +690,30 @@ async function pullNew() {
 }
 
 // 发送后立刻显示自己的气泡；排队的原因由服务端的 notice 事件给出
-async function sendText(text) {
+function sendText(text) {
   const c = state.chat;
-  c.sending.push(text);
+  const m = { id: nextMsgId++, text, state: 'sending', queued: false, node: null };
+  outboxOf(c.id).msgs.push(m);
+  return deliver(c.id, m);
+}
+
+// 首次发送和重试都走这里。等响应的时候用户可能已经离开、又打开了这个会话，所以只按会话 id 认
+async function deliver(id, m) {
+  const title = state.chat.session.title;
+  const box = outboxOf(id);
+  m.state = 'sending';
   renderTail(); scrollBottom();
   try {
-    const r = await api(`/api/sessions/${enc(c.id)}/messages`, { text });
-    if (r.status === 'answered') c.sending = c.sending.filter(t => t !== text); // 当作挂起请求的回答，不会进转录
+    const r = await api(`/api/sessions/${enc(id)}/messages`, { text: m.text });
+    if (r.status === 'answered') forget(box, m); // 当作挂起请求的回答，不会进转录
+    m.state = 'sent';
+    m.queued = r.status === 'queued';
   } catch (e) {
-    c.sending = c.sending.filter(t => t !== text);
-    if (e.status !== 401) c.failed.push(text);
+    m.state = 'failed';
+    const here = state.chat?.id === id;
+    if (!here && e.status !== 401 && box.msgs.includes(m)) toast(`「${title}」里有一条消息没发出去，回到会话里可以重试`);
   }
-  if (state.chat !== c) return;
+  if (state.chat?.id !== id || !state.chat.session) return;
   const stick = nearBottom(); // 等响应的时候用户可能已经往上翻了，不拉回来
   renderTail();
   if (stick) scrollBottom();
@@ -674,6 +780,8 @@ function openNewSession() {
     go.disabled = true;
     try {
       const r = await api('/api/sessions', { projectDir: dir, text });
+      // 开场消息也要等一会儿才进转录，先记着，免得打开是空白
+      outboxOf(r.sessionId).msgs.push({ id: nextMsgId++, text, state: 'sent', queued: false, node: null });
       location.hash = `#/s/${enc(r.sessionId)}`;
     } catch (err) {
       go.disabled = false;

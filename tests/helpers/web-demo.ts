@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Registry } from '../../src/db.js';
+import { isSyntheticText } from '../../src/catalog.js';
 import type { HistoryItem } from '../../src/history.js';
 import { WebAuth } from '../../src/web/auth.js';
 import {
@@ -14,10 +15,11 @@ import { WebServer, vendorFiles } from '../../src/web/server.js';
 
 const PORT = 8749;
 const PAGE = 30;
+const GAP = 2500; // 消息出队（或开始一轮）到写进转录的间隔，真实 daemon 要等 claude 启动
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const now = Date.now();
 
-interface Demo { view: SessionView; items: HistoryItem[]; queued: string[]; pinned?: boolean }
+interface Demo { view: SessionView; items: HistoryItem[]; queued: string[]; run: number; pinned?: boolean }
 const sessions = new Map<string, Demo>();
 const listeners = new Set<(ev: WebEvent) => void>();
 const emit = (ev: WebEvent) => { for (const l of listeners) l(ev); };
@@ -27,7 +29,7 @@ function add(id: string, title: string, projectDir: string, minutesAgo: number, 
   const { pinned, ...view } = extra;
   const last = [...items].reverse().find(i => i.kind === 'assistant') as { text: string } | undefined;
   sessions.set(id, {
-    pinned, items, queued: [],
+    pinned, items, queued: [], run: 0,
     view: {
       id, title, project: path.basename(projectDir), projectDir, status: 'idle', driver: null,
       preview: (last?.text ?? '').replace(/\s+/g, ' ').slice(0, 80), lastAt: now - minutesAgo * 60_000,
@@ -72,21 +74,38 @@ add('s-wide', '把订单导出改成异步任务，顺便统一一下导出文�
 
 const touch = (id: string, type: 'session' | 'activity' = 'session') => emit({ type, sessionId: id });
 
-function reply(id: string, text: string, delay = 1500) {
+// 跑一轮。prompt 和真实 daemon 一样晚一步才进转录：这段时间里它既不在队列里、也不在转录里；
+// 解析时会被过滤的文字（isSyntheticText）和写入前就被停掉的，永远不会出现
+function run(id: string, text: string, prompt?: string) {
   const s = sessions.get(id)!;
+  const n = ++s.run;
   s.view.status = 'running'; s.view.driver = 'web';
   touch(id);
-  setTimeout(() => {
-    if (s.view.status !== 'running') return; // 被停掉了
+  const answer = () => setTimeout(() => {
+    if (s.run !== n) return; // 被停掉了
     s.items.push(t('📖 Read：README.md', '💻 Bash：npm test'), a(text));
     s.view.preview = text.slice(0, 80); s.view.lastAt = Date.now();
     touch(id, 'activity');
-    const next = s.queued.shift();
-    s.view.queued = s.queued.length;
-    if (next) { s.items.push(u(next)); reply(id, `收到：${next}（演示回复）`); return; }
-    s.view.status = 'idle'; s.view.driver = null;
-    touch(id);
-  }, delay);
+    finish(id);
+  }, 1500);
+  if (prompt == null) { answer(); return; }
+  setTimeout(() => {
+    if (s.run !== n) return;
+    if (!isSyntheticText(prompt)) s.items.push(u(prompt));
+    touch(id, 'activity');
+    answer();
+  }, GAP);
+}
+
+// 一轮结束：排队的消息合并成一条接着跑，没有就空闲
+function finish(id: string) {
+  const s = sessions.get(id)!;
+  s.run++;
+  const next = s.queued.splice(0).join('\n\n');
+  s.view.queued = 0;
+  if (next) { run(id, `收到：${next}（演示回复）`, next); return; }
+  s.view.status = 'idle'; s.view.driver = null;
+  touch(id);
 }
 
 const get = (id: string) => {
@@ -140,9 +159,7 @@ const backend: WebBackend = {
       touch(id);
       return { status: 'queued', reason: desk ? 'desktop-busy' : 'busy' };
     }
-    s.items.push(u(text));
-    touch(id, 'activity');
-    reply(id, `收到：${text}（演示回复）`);
+    run(id, `收到：${text}（演示回复）`, text);
     return { status: 'started' };
   },
   async newSession(projectDir, text) {
@@ -150,15 +167,14 @@ const backend: WebBackend = {
     // 和真实 daemon 一样，目录不存在就拒绝；演示里目录都是假的，约定名字以 -deleted 结尾的算不存在
     if (projectDir.endsWith('-deleted')) throw new BadRequestError('项目目录不存在');
     const id = `s-new-${sessions.size}`;
-    add(id, text.split('\n')[0].slice(0, 30), projectDir, 0, [u(text)]);
-    reply(id, '新会话已经开始（演示回复）');
+    add(id, text.split('\n')[0].slice(0, 30), projectDir, 0, []);
+    run(id, '新会话已经开始（演示回复）', text);
     return { sessionId: id };
   },
   stop(id) {
     const s = get(id);
     if (s.view.status !== 'running' || s.view.driver === 'desktop') return '这个会话没有可以远程停止的轮次';
-    s.view.status = 'idle'; s.view.driver = null;
-    touch(id);
+    finish(id);
     return '🛑 已请求终止当前轮次';
   },
   answerPermission(requestId, answer) {
@@ -167,7 +183,7 @@ const backend: WebBackend = {
     s.view.pending = null;
     emit({ type: 'permission', sessionId: s.view.id, requestId, state: 'resolved' });
     const said = 'choice' in answer ? `已选择「${answer.choice}」` : answer.decision === 'allow' ? '已允许' : `已拒绝${answer.message ? `：${answer.message}` : ''}`;
-    reply(s.view.id, `${said}，按你的决定继续（演示回复）`);
+    run(s.view.id, `${said}，按你的决定继续（演示回复）`);
     return true;
   },
   subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
@@ -177,9 +193,21 @@ const backend: WebBackend = {
 
 // 库文件位置固定：演示服务重启后登录态还在（会话数据是内存里的，重启即重置）
 const auth = new WebAuth(new Registry(path.join(os.tmpdir(), 'bridge-web-demo.sqlite')));
-const server = new WebServer({
-  backend, auth, publicUrl: '', staticDir: path.join(root, 'web'), vendor: vendorFiles(root), log: s => console.log(s),
+const open = async () => {
+  const srv = new WebServer({
+    backend, auth, publicUrl: '', staticDir: path.join(root, 'web'), vendor: vendorFiles(root), log: s => console.log(s),
+  });
+  await srv.listen(PORT);
+  return srv;
+};
+let server: WebServer | null = await open();
+// 模拟断网：kill -USR2 <pid> 关掉端口，再来一次恢复。进程不退出，登录令牌和会话数据都还在
+process.on('SIGUSR2', async () => {
+  const old = server;
+  server = null;
+  if (old) await old.close(); else server = await open();
+  console.log(server ? '端口已恢复' : '端口已关闭');
 });
-await server.listen(PORT);
+setInterval(() => {}, 60_000); // 端口关着的时候也不让进程退出
 console.log('演示服务已启动（假数据）。登录链接（每个只能用一次，5 分钟内有效）：');
 for (let i = 0; i < 3; i++) console.log(`  http://127.0.0.1:${PORT}/#/login?t=${auth.issueLoginToken()}`);
