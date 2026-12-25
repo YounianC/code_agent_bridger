@@ -1,6 +1,6 @@
 # code-agent-bridger
 
-把 Claude Code 会话桥接到飞书：在机器人单聊里点菜单选会话、直接发消息驱动它干活，进度与决策实时推回飞书。
+把 Claude Code 会话桥接到飞书和手机网页：在机器人单聊里点菜单选会话、直接发消息驱动它干活，进度与决策实时推回飞书；也可以在手机浏览器里打开一个完整的客户端，看会话列表、聊天、审批。
 
 ## 架构
 
@@ -10,6 +10,7 @@
 │  · 菜单/会话列表卡片  │◄──────►│  ├─ 飞书连接器（收消息/卡片回调，发卡片） │
 │  · 决策卡片           │        │  ├─ 会话注册表（当前会话指针, SQLite）    │
 └──────────────────────┘        │  ├─ 路由/状态机（忙碌检测、消息队列）      │
+                                │  ├─ 手机网页（127.0.0.1:8748，走隧道）    │
                                 │  └─ Runner（claude --resume -p 无头续跑） │
                                 │       ▲ 本地 HTTP (127.0.0.1)            │
                                 │  hooks（settings.json 薄脚本，curl 上报） │
@@ -17,6 +18,8 @@
                                 │  Claude 会话（终端 / 桌面 App，照常使用）  │
                                 └─────────────────────────────────────────┘
 ```
+
+手机网页是 daemon 里的另一个本地服务，只监听 `127.0.0.1:8748`，通过你自己建的隧道对外，见[手机网页](#手机网页)。
 
 ### 代码结构
 
@@ -31,13 +34,14 @@
 | `src/hooks/endpoint.ts`、`assets/hook.js` | 127.0.0.1 上的本地 HTTP 服务，接收 Claude Code hooks 上报 |
 | `src/watcher.ts`、`src/transcript.ts` | 监听并解析 `~/.claude/projects` 下的转录文件 |
 | `src/state.ts` | 会话忙闲判断与投递决策 |
-| `src/desktop.ts` | 桌面 App 协调：读置顶和标题，续跑前停掉空闲的桌面进程 |
+| `src/desktop.ts` | 桌面 App 协调：读置顶（以会话的星标为准）和标题，续跑前停掉空闲的桌面进程 |
 | `src/db.ts` | SQLite 注册表：会话、消息队列、话题、杂项状态 |
 | `src/title.ts` | 给飞书上新开的会话生成短标题 |
 | `src/catalog.ts` | 会话目录：扫描转录，给出标题、项目、最后对话时间和预览；飞书列表和手机网页共用 |
 | `src/history.ts` | 把转录解析成聊天条目，按游标翻页，供手机网页显示 |
 | `src/web/` | 手机网页服务：一次性令牌登录与设备登录态（`auth.ts`）、静态文件 + 接口 + 事件流（`server.ts`）、daemon 对网页暴露的能力的接口定义（`backend.ts`） |
 | `web/` | 手机网页前端：原生 JS 模块，不打包 |
+| `assets/` | hook 上报脚本，以及 daemon 和隧道的 launchd 模板 |
 
 `docs/history/` 下是 V1 初版的设计文档和实施计划，已过时，仅作存档。
 
@@ -55,6 +59,7 @@
 > 4. 运行 bridge install-hooks 前先备份 ~/.claude/settings.json。
 > 5. 配置 launchd 时用 README 里生成 plist 的命令，生成后给我看路径，确认后再 bootstrap。
 > 6. 最后验证：bridge status 里 paired 为 true，我在飞书发「菜单」能收到卡片；有问题按「常见问题」排查。
+> 7. 手机网页是可选的，上面都通了再问我要不要配；要配就按「手机网页 → 开通」里的提示词另起一轮。
 > ```
 
 ### 0. 前置条件
@@ -179,6 +184,10 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.younian.bridge.plist
 | 停用自启 | `launchctl bootout gui/$(id -u)/com.younian.bridge` |
 | 看日志 | `bridge logs`（最近 50 行，完整日志在 `~/.bridge/bridge.log`）；进程起不来时看 `/tmp/bridge.err.log` |
 
+### 5. 开通手机网页（可选）
+
+飞书这边通了就可以用了。想在手机浏览器里用完整的客户端（会话列表、按项目筛选、聊天、审批），按[手机网页 → 开通](#开通)再配一条隧道，先用临时地址试的话 5 分钟就够。
+
 ### 可选配置
 
 编辑 `~/.bridge/config.json` 后重启 daemon 生效：
@@ -220,6 +229,22 @@ rm ~/Library/LaunchAgents/com.younian.bridge.plist
 npm unlink -g code-agent-bridger
 ```
 
+配过手机网页固定域名的，再把隧道停掉并删除：
+
+```bash
+launchctl bootout gui/$(id -u)/com.younian.bridge-tunnel
+```
+
+```bash
+rm ~/Library/LaunchAgents/com.younian.bridge-tunnel.plist ~/.cloudflared/bridge.yml
+```
+
+```bash
+cloudflared tunnel delete bridge
+```
+
+指向隧道的那条 DNS 记录要到 Cloudflare 后台的 DNS 页面手动删。
+
 然后手动从 `~/.claude/settings.json` 里删掉命令为 `node ~/.bridge/hook.js` 的那几条 hook，最后删除数据目录 `~/.bridge`（里面有配置、数据库、日志和下载的图片）。
 
 ## 使用方式
@@ -256,30 +281,213 @@ npm unlink -g code-agent-bridger
 
 ### 开通
 
-从旧版本升级的，先在仓库目录执行 `npm install && npm run build` 再重启 daemon：手机网页用到新增的依赖（`marked`、`dompurify`），没装的话页面一片空白。
+网页服务只监听本机的 `127.0.0.1:8748`。要在手机上用，需要一条隧道，把一个公网 HTTPS 地址转到这个端口。下面以 Cloudflare Tunnel 为例，有两种做法：
 
-1. **建一条隧道**，把一个公网 HTTPS 地址指向本机的 `127.0.0.1:8748`。以 Cloudflare Tunnel 为例：
+| | 方式一：临时地址 | 方式二：固定域名 |
+|---|---|---|
+| 适合 | 先试一下 | 长期使用 |
+| 需要 | 装好 `cloudflared` | 一个 Cloudflare 账号，一个解析交给 Cloudflare 的域名 |
+| 地址 | 每次重启隧道都会变 | 不变 |
+| 地址变了之后 | 改 `publicUrl`、重启 daemon、手机重新登录 | — |
+| 耗时 | 5 分钟 | 30 分钟左右，大半是等域名和证书生效 |
+
+建议先用方式一确认页面能用，再换成方式二。
+
+> **让 AI 帮你配**：把下面这段贴给你的 Claude Code（或其他编码 AI）即可。Cloudflare 后台的操作和浏览器授权仍然需要你自己动手。
+>
+> ```text
+> 请按 https://github.com/YounianC/code_agent_bridger 的 README「手机网页 → 开通」帮我配置手机网页，用方式二（固定域名），严格按步骤顺序执行。
+> 1. 先确认 bridge status 里 paired 为 true、cloudflared 已安装；没装就告诉我安装命令，由我来装。
+> 2. 域名接入 Cloudflare、改 NS、浏览器里授权这些你操作不了：整理成一份清单给我，等我说生效了再继续。
+> 3. 隧道只能转发 127.0.0.1:8748，任何地方都不能出现 8747。
+> 4. 不要读取或打印 ~/.bridge/config.json 里的密钥，也不要打印 ~/.cloudflared 下凭证文件的内容；改 publicUrl 时只动这一个字段，文件权限保持 600。
+> 5. 生成 launchd 的 plist 后给我看路径，确认后再 bootstrap；重启 daemon 前先确认 bridge status 里 running 为 0。
+> 6. 最后按「验证」一节逐条检查，证书没签发就等一会儿再试，不要改用 http；并提醒我在 Cloudflare 打开「始终使用 HTTPS」。
+> ```
+
+#### 0. 准备
+
+- **飞书这边已经配好**：`bridge status` 里 `paired` 为 `true`。登录链接是通过飞书发给你的。
+- **依赖是新的**：从旧版本升级的，先在仓库目录执行 `npm install && npm run build` 再重启 daemon。手机网页用到新增的依赖（`marked`、`dompurify`），没装的话页面一片空白。
+- **装好 cloudflared**：
+
+  ```bash
+  brew install cloudflared
+  ```
+
+> **隧道只能指向 8748。** `8747` 是给本机 hooks 和权限审批用的端口，没有任何鉴权，暴露出去等于把电脑交给别人。
+
+#### 方式一：临时地址
+
+1. **开隧道**。开一个终端运行下面的命令，保持不关。输出里有一行 `https://xxxx.trycloudflare.com`，就是公网地址。
 
    ```bash
    cloudflared tunnel --url http://127.0.0.1:8748
    ```
 
-   这条命令给的是临时地址，每次重启都会变；变了之后要把 `publicUrl` 改成新地址并重启 daemon，否则经隧道的请求全部返回 403（`forbidden host`），登录不了。长期使用请建命名隧道并绑定自己的域名。
+2. **填公网地址并重启 daemon**，见下面的[填公网地址](#填公网地址)。
+3. **登录手机**，见下面的[登录手机](#登录手机)。
 
-   > **隧道只能指向 8748。** `8747` 是给本机 hooks 和权限审批用的端口，没有任何鉴权，暴露出去等于把电脑交给别人。
+这个地址每次重启隧道（关终端、重启电脑）都会变。变了之后经旧地址和新地址的请求都返回 403（`forbidden host`），要把 `publicUrl` 改成新地址、重启 daemon，手机上再登录一次。
 
-2. **填公网地址**：在 `~/.bridge/config.json` 里加上 `"publicUrl": "https://你的隧道地址"`，重启 daemon。
-3. **登录手机**：在飞书给机器人发 **「网页」**（或 `/web`、`手机网页`），点卡片上的「登录此设备」打开网页，再点页面上的「登录此设备」完成登录。链接 5 分钟内有效、只能用一次；登录后这台设备免登录，从最后一次使用起 30 天内有效。网络不通或服务器出错时按钮还在，可以再点一次。网页服务没启动成功时（如 8748 端口被占用），机器人会回复原因，不发链接。
+#### 方式二：固定域名
 
-想加到手机主屏幕：飞书内置浏览器和系统浏览器的登录态不通，卡片后面跟着一条只有网址的消息，长按复制到 Safari / Chrome 打开登录，再用浏览器的「添加到主屏幕」。
+**1. 准备一个解析在 Cloudflare 的域名**
+
+Cloudflare 的免费套餐要求把整个域名的 DNS 解析交给它（只在别处加一条 CNAME 的接法要 Business 及以上套餐）。域名本身不用转走，在哪里注册的都行：
+
+1. 在 [dash.cloudflare.com](https://dash.cloudflare.com) 添加站点，填你的域名，套餐选 Free。
+2. 记下它给的两个 NS 地址，到域名注册商那里把这个域名的 DNS 服务器改成这两个。
+3. 等 Cloudflare 里站点状态变成 Active，一般几分钟到一两个小时。
+
+不想动现有域名的解析，就另外注册一个便宜的域名专门给它用。新注册的域名要先过实名认证才会解析。
+
+**2. 登录并创建隧道**
+
+```bash
+cloudflared tunnel login
+```
+
+浏览器会弹出授权页，选刚才的域名，点 Authorize。然后创建隧道，名字叫 `bridge`：
+
+```bash
+cloudflared tunnel create bridge
+```
+
+输出里有一串隧道 ID（形如 `a1b2c3d4-…`），同时生成凭证文件 `~/.cloudflared/<隧道 ID>.json`。这个文件相当于隧道的密码，不要发给别人。
+
+**3. 把子域名指向隧道**
+
+最后一个参数只写子域名的前缀，它会自动接到你授权的域名上。比如域名是 `example.com`，下面这条得到 `claude.example.com`：
+
+```bash
+cloudflared tunnel route dns bridge claude
+```
+
+输出里的 `Added CNAME claude.example.com` 就是完整域名。
+
+**4. 写隧道配置**
+
+新建 `~/.cloudflared/bridge.yml`，把隧道 ID 和域名换成你自己的：
+
+```yaml
+tunnel: <隧道 ID>
+credentials-file: /Users/<你的用户名>/.cloudflared/<隧道 ID>.json
+ingress:
+  - hostname: claude.example.com
+    service: http://127.0.0.1:8748   # 只能是 8748
+  - service: http_status:404
+```
+
+检查配置，输出 `OK` 才对：
+
+```bash
+cloudflared tunnel --config ~/.cloudflared/bridge.yml ingress validate
+```
+
+**5. 设置开机自启**
+
+在仓库目录执行，生成 launchd 配置并启动。之后登录系统时隧道自动启动，断了自动重连：
+
+```bash
+sed -e "s|REPLACE_WITH_CLOUDFLARED_PATH|$(command -v cloudflared)|" \
+    -e "s|REPLACE_WITH_HOME|$HOME|g" \
+    assets/com.younian.bridge-tunnel.plist > ~/Library/LaunchAgents/com.younian.bridge-tunnel.plist
+```
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.younian.bridge-tunnel.plist
+```
+
+检查：几秒后日志里应该有 4 行 `Registered tunnel connection`。
+
+```bash
+grep "Registered tunnel connection" ~/.bridge/tunnel.log | tail -4
+```
+
+**6. 填公网地址并重启 daemon**，见下面的[填公网地址](#填公网地址)，地址写 `https://claude.example.com`。
+
+**7. 在 Cloudflare 打开「始终使用 HTTPS」**
+
+后台 → SSL/TLS → 边缘证书（Edge Certificates）→ Always Use HTTPS。不打开的话用 `http://` 也能访问到页面。
+
+**8. 验证**，见下面的[验证](#验证)。通过后[登录手机](#登录手机)。
+
+隧道的日常维护：
+
+| 操作 | 命令 |
+|---|---|
+| 看隧道日志 | `tail -f ~/.bridge/tunnel.log` |
+| 改了 `bridge.yml` 后重启隧道 | `launchctl kickstart -k gui/$(id -u)/com.younian.bridge-tunnel` |
+| 临时关闭公网访问 | `launchctl bootout gui/$(id -u)/com.younian.bridge-tunnel` |
+| 恢复公网访问 | `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.younian.bridge-tunnel.plist` |
+
+#### 填公网地址
+
+在 `~/.bridge/config.json` 里加一项 `publicUrl`，写完整网址、只到域名为止，其他字段不要动：
+
+```json
+"publicUrl": "https://claude.example.com"
+```
+
+然后重启 daemon。重启会打断正在跑的轮次，先看 `bridge status` 里的 `running` 是不是 0：
+
+```bash
+launchctl kickstart -k gui/$(id -u)/com.younian.bridge
+```
+
+没用 launchd 托管的，在运行 `bridge start` 的终端里按 Ctrl+C 再启动一次。
+
+检查：下面这条应该输出 `手机网页服务已启动：127.0.0.1:8748，公网地址 https://claude.example.com`。结尾是「publicUrl 配置有误，只能在本机访问」说明地址写错了，在飞书发「网页」能看到具体错在哪；是「启动失败」说明端口被占用。
+
+```bash
+grep "手机网页" ~/.bridge/bridge.log | tail -1
+```
+
+网页服务只认 `publicUrl` 里的那个域名，所以每次换地址都要改这里并重启。
+
+#### 验证
+
+把域名换成你的，三条的结果应该和注释一致：
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" https://claude.example.com/             # 200：页面能打开
+curl -s -o /dev/null -w "%{http_code}\n" https://claude.example.com/api/sessions # 401：没登录拿不到数据
+curl -s -o /dev/null -w "%{http_code}\n" https://claude.example.com/status       # 404：8747 的接口没有暴露
+```
+
+第三条如果返回 200，说明隧道指到了 8747，**立刻停掉隧道**，把配置改成 8748。
+
+#### 登录手机
+
+1. 在飞书给机器人发 **「网页」**（或 `/web`、`手机网页`）。机器人回一张登录卡片，后面跟着一条只有网址的消息。
+2. 点卡片上的「登录此设备」打开网页，再点页面上的「登录此设备」。链接 5 分钟内有效、只能用一次。
+3. 登录后这台设备免登录，从最后一次使用起 30 天内有效。
+
+想用系统浏览器或加到主屏幕：飞书内置浏览器和系统浏览器的登录态不通。长按那条只有网址的消息复制，到 Safari / Chrome 里打开登录，再用浏览器的「添加到主屏幕」。
 
 只在这台 Mac 上看页面（不经过隧道）：daemon 运行时执行 `bridge web-link`，它会打印一个本机登录链接。这个链接同样 5 分钟内有效、只能用一次，而且只在本机地址上有效，把地址换成公网的会提示链接已失效。
 
+#### 开通时的常见问题
+
+| 现象 | 原因和处理 |
+|---|---|
+| 页面返回 403，内容是 `forbidden host` | 访问用的域名和 `publicUrl` 不一致：临时地址变了，或者改了 `publicUrl` 还没重启 daemon |
+| `https://` 打不开，`curl` 报 SSL 握手失败 | 新接入 Cloudflare 的域名证书还没签发，一般等十几分钟到半小时。这期间不要改用 `http://` |
+| 飞书发「网页」不给链接 | 回复里写了原因：`publicUrl` 没填或写错，或者网页服务没起来（如 8748 端口被占用） |
+| 页面一片空白 | 升级后没装新依赖：`npm install && npm run build`，再重启 daemon |
+| 点「登录此设备」提示链接已失效 | 超过 5 分钟或已经用过：重新发「网页」。网络不通或服务器出错时按钮还在，可以再点一次 |
+| 换了域名后手机要重新登录 | 正常：登录态是按域名记的 |
+| 隧道日志里没有 `Registered tunnel connection` | `bridge.yml` 里的隧道 ID 或凭证文件路径不对；或者这台电脑连不上 Cloudflare |
+| 提示登录尝试过多 | 10 分钟内失败 10 次会锁 10 分钟，等锁定过去再发「网页」 |
+
 ### 用法
 
-- **会话列表**分四组：需要你处理 → 运行中 → 置顶 → 最近。左上角可以按项目筛选；「需要你处理」和「运行中」不受筛选影响，不会被藏起来。在桌面 App 里改了置顶，网页最多晚 30 秒跟上。右上角可以搜索标题或项目。
-- **审批和选择**可以直接在列表或聊天页里点。也可以在输入框里直接打字：对选择题是自定义回答，对权限审批是「拒绝并补充说明」。
-- **聊天页**显示会话的历史，电脑上、飞书上聊的内容也在里面（工具调用折叠成一条，往上滚加载更早的）。顶部一排是其他正在跑或等你处理的会话，点一下就切过去。飞书或网页驱动的轮次可以点「停止」，电脑上跑的要在电脑上停。
+- **会话列表**分四组：需要你处理 → 运行中 → 置顶 → 最近。每行前面是项目头像（项目名的首字母，同一个项目颜色固定），行尾是状态：正在跑的标出是谁在驱动（手机 / 飞书 / 电脑），等你处理的标「待处理」，电脑上开着的标「电脑已打开」，其余显示最近活动时间。右上角可以搜索标题或项目。
+- **切换项目**：点左上角的大标题，在弹层里选项目；「需要你处理」和「运行中」不受筛选影响，不会被藏起来。
+- **置顶**以桌面 App 侧边栏的置顶为准（读的是会话上的星标，取消置顶的不会再出现），飞书的「置顶会话」也是同一份。在桌面改了置顶，网页最多晚 30 秒跟上。
+- **审批和选择**可以直接在列表顶部的「需要你处理」卡片上点「允许 / 拒绝」或选项，也可以进聊天页点。还可以在输入框里直接打字：对选择题是自定义回答，对权限审批是「拒绝并补充说明」。
+- **聊天页**显示会话的历史，电脑上、飞书上聊的内容也在里面（工具调用折叠成一条，往上滚加载更早的）。有其他会话正在跑或等你处理时，顶部会出现一排快捷切换：第一个是当前会话，后面的点一下就切过去。飞书或网页驱动的轮次可以点「停止」，电脑上跑的要在电脑上停。
 - **发出的消息**在请求返回前标着「发送中」；服务端让它排队时标「排队中」。发送失败的标红，点一下重试，离开会话再回来还在；那一轮没跑起来的消息也会留在页面上，直到后面发的消息进了会话记录。这些本地气泡刷新页面后就没了。
 - **重启提示**：daemon 重启打断了某一轮时，在网页上打开那个会话会看到一行提示。
 - **新会话**：点右下角的「新会话」，选项目目录（已经按项目筛选时直接用那个项目），输入开场消息。还没有会话的目录，先在「切换项目」里输入绝对路径添加。
@@ -294,6 +502,8 @@ npm unlink -g code-agent-bridger
 ### 安全
 
 - 网页服务只监听本机，对外完全靠你的隧道。建议在隧道一侧再加一层访问控制（如 Cloudflare Access）。
+- 用 Cloudflare 固定域名的，在后台打开「始终使用 HTTPS」。登录 Cookie 只在 https 下发送，但不打开的话 `http://` 也能访问到页面，登录时提交的一次性令牌会明文经过网络。
+- 网页服务只接受发给 `publicUrl` 那个域名（和本机地址）的请求，其他域名一律 403。
 - 登录链接是一次性的，不会出现在服务器日志里（令牌在 `#` 后面，并且要点按钮才生效，聊天软件的链接预览不会把它用掉）。
 - 每次有设备登录，飞书会收到一条「新设备已登录」。不是你本人操作时，在网页「设置」里点「注销全部设备」。提示「注销失败」时设备仍是登录状态，要重试到回到登录页为止。注销后那些设备上开着的页面也会断开。
 - 10 分钟内登录失败 10 次会锁定 10 分钟。锁定是全局的：任何能访问公网地址的人试错，也会让你在锁定期间登录不了；已经登录的设备不受影响。

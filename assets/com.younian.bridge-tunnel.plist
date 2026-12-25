@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- 手机网页的固定域名隧道：登录后自动启动，断了自动重连。配置见 README「手机网页 → 开通」 -->
+  <key>Label</key><string>com.younian.bridge-tunnel</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>REPLACE_WITH_CLOUDFLARED_PATH</string>
+    <string>tunnel</string>
+    <string>--no-autoupdate</string>
+    <string>--config</string>
+    <string>REPLACE_WITH_HOME/.cloudflared/bridge.yml</string>
+    <string>run</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <!-- cloudflared 的日志都写到 stderr -->
+  <key>StandardOutPath</key><string>/dev/null</string>
+  <key>StandardErrorPath</key><string>REPLACE_WITH_HOME/.bridge/tunnel.log</string>
+</dict>
+</plist>
