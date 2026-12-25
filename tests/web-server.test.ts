@@ -177,3 +177,68 @@ test('event stream delivers backend events; foreground follows visibility and th
   await new Promise(r => setTimeout(r, 50));
   expect(visible).toEqual([true, false]); // 连接断开即不在前台
 });
+
+test('a multi-byte character split across body chunks arrives intact', async () => {
+  const { cookie } = await login();
+  const data = Buffer.from(JSON.stringify({ text: '继续修复' }));
+  const cut = data.indexOf(Buffer.from('续')) + 1; // 切在一个汉字的 UTF-8 字节中间
+  const status = await new Promise<number>((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port, method: 'POST', path: '/api/sessions/s1/messages',
+      headers: { cookie, 'content-type': 'application/json', origin: `http://127.0.0.1:${port}`, 'content-length': data.length },
+    }, res => { res.resume(); res.on('end', () => resolve(res.statusCode!)); });
+    req.on('error', reject);
+    req.write(data.subarray(0, cut));
+    setTimeout(() => req.end(data.subarray(cut)), 30);
+  });
+  expect(status).toBe(200);
+  expect(calls).toContainEqual(['sendMessage', 's1', '继续修复']);
+});
+
+function openEvents(cookie: string): { ended: () => boolean; destroy: () => void } {
+  let ended = false;
+  const req = http.get({ host: '127.0.0.1', port, path: '/api/events', headers: { cookie } }, res => {
+    res.resume();
+    res.on('end', () => { ended = true; });
+  });
+  return { ended: () => ended, destroy: () => req.destroy() };
+}
+const tick = () => new Promise(r => setTimeout(r, 50));
+
+test('logout ends the event streams of this device only; logout-all ends every stream', async () => {
+  const a = await login();
+  const b = await login();
+  const a1 = openEvents(a.cookie);
+  const a2 = openEvents(a.cookie);
+  const other = openEvents(b.cookie);
+  await tick();
+  await call('POST', '/api/visibility', { cookie: a.cookie, body: { visible: true } });
+  expect(visible).toEqual([true]);
+
+  await call('POST', '/api/logout', { cookie: a.cookie, body: {} });
+  await tick();
+  expect([a1.ended(), a2.ended(), other.ended()]).toEqual([true, true, false]);
+  expect(visible).toEqual([true, false]);
+
+  await call('POST', '/api/visibility', { cookie: b.cookie, body: { visible: true } });
+  await call('POST', '/api/logout-all', { cookie: b.cookie, body: {} });
+  await tick();
+  expect(other.ended()).toBe(true);
+  expect(visible).toEqual([true, false, true, false]);
+  for (const s of [a1, a2, other]) s.destroy();
+});
+
+test('a body over the size limit gets a 413 JSON error', async () => {
+  const { cookie } = await login();
+  const r = await call('POST', '/api/sessions/s1/messages', { cookie, body: { text: 'x'.repeat(1_100_000) } });
+  expect(r.status).toBe(413);
+  expect(r.json).toEqual({ error: 'too large' });
+  expect(calls.some(c => c[0] === 'sendMessage')).toBe(false);
+});
+
+test('a malformed percent-escape in a path is a 400', async () => {
+  const { cookie } = await login();
+  expect((await call('GET', '/api/sessions/%E0%A4%A/history', { cookie })).status).toBe(400);
+  expect((await call('POST', '/api/sessions/%E0%A4%A/stop', { cookie, body: {} })).status).toBe(400);
+  expect((await call('POST', '/api/permissions/%E0%A4%A', { cookie, body: { decision: 'allow' } })).status).toBe(400);
+});

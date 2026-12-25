@@ -36,6 +36,12 @@ export function vendorFiles(root: string): Record<string, string> {
   };
 }
 
+class TooLargeError extends Error {}
+
+function decodeSegment(s: string): string {
+  try { return decodeURIComponent(s); } catch { throw new BadRequestError('路径编码不合法'); }
+}
+
 function parseCookies(header: string | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   for (const part of (header ?? '').split(';')) {
@@ -47,13 +53,15 @@ function parseCookies(header: string | undefined): Record<string, string> {
 
 function readJson(req: http.IncomingMessage): Promise<any> {
   return new Promise((resolve, reject) => {
-    let data = ''; let size = 0;
+    const chunks: Buffer[] = []; let size = 0;
     req.on('data', (c: Buffer) => {
       size += c.length;
-      if (size > MAX_BODY) { reject(new BadRequestError('请求体过大')); req.destroy(); return; }
-      data += c.toString('utf8');
+      // 超限后只丢弃不缓存，继续读完，客户端才收得到 413 而不是连接被重置
+      if (size > MAX_BODY) { chunks.length = 0; reject(new TooLargeError()); return; }
+      chunks.push(c);
     });
     req.on('end', () => {
+      const data = Buffer.concat(chunks).toString('utf8'); // 整体解码，避免多字节字符被分块切坏
       try { resolve(data ? JSON.parse(data) : {}); } catch { reject(new BadRequestError('不是合法的 JSON')); }
     });
     req.on('error', reject);
@@ -90,6 +98,7 @@ export class WebServer {
     this.unsubscribe = o.backend.subscribe(ev => this.broadcast(ev));
     this.server = http.createServer((req, res) => {
       this.handle(req, res).catch(e => {
+        if (e instanceof TooLargeError) return this.json(res, 413, { error: 'too large' });
         if (e instanceof NotFoundError) return this.json(res, 404, { error: e.message || 'not found' });
         if (e instanceof BadRequestError) return this.json(res, 400, { error: e.message || 'bad request' });
         this.o.log?.(`web error ${req.method} ${req.url}: ${(e as Error)?.stack ?? e}`);
@@ -137,6 +146,13 @@ export class WebServer {
     this.o.backend.setPageVisible(fg);
   }
 
+  // 断开一条事件流：客户端断开和登出都走这里
+  private dropStream(res: http.ServerResponse): void {
+    this.streams.delete(res);
+    res.end();
+    this.recompute();
+  }
+
   private serveStatic(res: http.ServerResponse, p: string): void {
     let file = this.o.vendor[p];
     if (!file) {
@@ -162,7 +178,7 @@ export class WebServer {
     });
     res.write(': ok\n\n');
     this.streams.set(res, cookie);
-    req.on('close', () => { this.streams.delete(res); this.recompute(); });
+    req.on('close', () => this.dropStream(res));
     this.recompute();
   }
 
@@ -213,7 +229,7 @@ export class WebServer {
       if (p === '/api/devices') return this.json(res, 200, auth.devices(cookie));
       const m = /^\/api\/sessions\/([^/]+)(\/history)?$/.exec(p);
       if (m) {
-        const id = decodeURIComponent(m[1]);
+        const id = decodeSegment(m[1]);
         if (!m[2]) {
           const v = b.getSession(id);
           return v ? this.json(res, 200, v) : this.json(res, 404, { error: 'not found' });
@@ -234,6 +250,7 @@ export class WebServer {
     if (p === '/api/logout') {
       auth.logout(cookie!);
       this.visible.delete(cookie!);
+      for (const [s, c] of this.streams) if (c === cookie) this.dropStream(s);
       this.recompute();
       res.setHeader('Set-Cookie', clear);
       return this.json(res, 200, { ok: true });
@@ -241,6 +258,7 @@ export class WebServer {
     if (p === '/api/logout-all') {
       auth.logoutAll();
       this.visible.clear();
+      for (const s of this.streams.keys()) this.dropStream(s);
       this.recompute();
       res.setHeader('Set-Cookie', clear);
       return this.json(res, 200, { ok: true });
@@ -256,7 +274,7 @@ export class WebServer {
     }
     const sm = /^\/api\/sessions\/([^/]+)\/(messages|stop)$/.exec(p);
     if (sm) {
-      const id = decodeURIComponent(sm[1]);
+      const id = decodeSegment(sm[1]);
       if (sm[2] === 'stop') return this.json(res, 200, { message: b.stop(id) });
       return this.json(res, 200, await b.sendMessage(id, requireText(body)));
     }
@@ -264,7 +282,7 @@ export class WebServer {
     if (pm) {
       const answer = parseAnswer(body);
       if (!answer) throw new BadRequestError('回答不合法');
-      return b.answerPermission(decodeURIComponent(pm[1]), answer)
+      return b.answerPermission(decodeSegment(pm[1]), answer)
         ? this.json(res, 200, { ok: true })
         : this.json(res, 409, { error: 'already resolved' });
     }
