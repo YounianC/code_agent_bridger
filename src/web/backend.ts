@@ -36,7 +36,11 @@ export interface SessionGroups {
 
 export interface ProjectItem { dir: string; name: string; sessions: number; running: number; pending: number }
 
-export interface HistoryResponse extends HistoryPage { queued: string[]; session: SessionView }
+export interface HistoryResponse extends HistoryPage {
+  queued: string[];
+  session: SessionView;
+  notices: string[];   // 页面打开时要显示的系统提示（如 daemon 重启导致上一轮中断）
+}
 
 export type SendResult =
   | { status: 'started' | 'answered' }

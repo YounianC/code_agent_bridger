@@ -1089,3 +1089,46 @@ test('transcript changes emit one debounced activity event, for any session', as
   await tick(400);
   expect(events.filter(e => e.type === 'activity' && e.sessionId === 's9').length).toBe(1);
 });
+
+test('a turn interrupted by a daemon restart leaves a notice the page can fetch until the next turn', async () => {
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  await startSession('s2', transcript('s2', [userLine('二')]), '/p/app');
+  reg.updateSession('s1', { state: 'bridge-running' }); // 上一个进程留下的状态
+  daemon = makeDaemon();
+  daemon.recover();
+  await tick();
+  const notice = '⚠️ daemon 重启，上一轮已中断，可重发消息';
+  expect(daemon.interruptedNotice('s1')).toBe(notice);
+  expect(daemon.interruptedNotice('s2')).toBeNull();
+  expect(str(lastOf('md')!.content)).toContain(notice);
+  await daemon.webSend('s1', '重发');
+  expect(runs.length).toBe(1);
+  expect(daemon.interruptedNotice('s1')).toBeNull();
+});
+
+test('web queue notice for a full concurrency limit does not mention /now; Feishu keeps the hint', async () => {
+  daemon = makeDaemon({ cfg: { maxConcurrent: 1 } });
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  await startSession('s2', transcript('s2', [userLine('二')]), '/p/app');
+  const events: any[] = [];
+  daemon.subscribe(e => events.push(e));
+  await daemon.webSend('s1', '占住并发');
+  expect(await daemon.webSend('s2', '网页排队')).toEqual({ status: 'queued', reason: 'concurrency' });
+  expect(events.filter(e => e.type === 'notice').map(e => e.text)).toEqual(['⏳ 已排队（并发已满或会话刚有活动），空闲后自动投递']);
+  await select('s2');
+  await msg('飞书排队');
+  expect(str(lastOf('md')!.content)).toContain('⏳ 已排队（并发已满或会话刚有活动），空闲后自动投递；/now 可强制投递');
+});
+
+test('web queue notice for a locally active session does not mention /now; Feishu keeps the hint', async () => {
+  daemon = makeDaemon({ cfg: { queueWhenActive: true } });
+  await startSession('s1', transcriptWith('x'), '/p/app');
+  reg.updateSession('s1', { pid: null }); // 无 pid + 60s 内有写入 => 本地活跃
+  const events: any[] = [];
+  daemon.subscribe(e => events.push(e));
+  expect(await daemon.webSend('s1', '网页排队')).toEqual({ status: 'queued', reason: 'desktop-busy' });
+  expect(events.filter(e => e.type === 'notice').map(e => e.text)).toEqual(['🖥️ 会话正在电脑上活跃，已排队，空闲后自动投递']);
+  await select('s1');
+  await msg('飞书排队');
+  expect(str(lastOf('md')!.content)).toContain('🖥️ 会话正在电脑上活跃，已排队（发送 /now 强制投递）');
+});

@@ -37,6 +37,7 @@ const RESPAWN_CHECK_MS = 5_000;        // 续跑期间检查桌面是否把进�
 const PUSH_DEBOUNCE_MS = 2_000;        // 本地活动推送的合并窗口
 const ACTIVITY_DEBOUNCE_MS = 300;      // 转录变化通知网页的合并窗口
 const PAGE_SIZE = 8;
+const RESTART_NOTICE = '⚠️ daemon 重启，上一轮已中断，可重发消息';
 
 // meta 表键：单聊里的「当前会话」「看进度的会话」「下一条消息新开会话的目录」
 const META_CURRENT = 'current';
@@ -95,6 +96,7 @@ export class BridgeDaemon {
   private activityTimers = new Map<string, NodeJS.Timeout>();
   private turnOrigin = new Map<string, MessageOrigin>();   // 正在跑的这一轮是谁发起的
   private pageVisible = false;                             // 手机网页是否在前台
+  private interrupted = new Set<string>();                 // 上一轮被 daemon 重启中断、还没开始新一轮的会话
 
   constructor(d: DaemonDeps) {
     this.cfg = d.cfg; this.reg = d.registry; this.feishu = d.feishu;
@@ -155,8 +157,8 @@ export class BridgeDaemon {
     }
     for (const s of this.reg.listSessions(['bridge-running'])) {
       this.reg.updateSession(s.sessionId, { state: 'idle' });
-      this.out(s.sessionId, '⚠️ daemon 重启，上一轮已中断，可重发消息');
-      this.emit({ type: 'notice', sessionId: s.sessionId, text: '⚠️ daemon 重启，上一轮已中断，可重发消息' });
+      this.out(s.sessionId, RESTART_NOTICE);
+      this.interrupted.add(s.sessionId);
       void this.tryDeliver(s.sessionId);
     }
     for (const s of this.reg.listSessions(['idle', 'local-active'])) {
@@ -234,6 +236,11 @@ export class BridgeDaemon {
   }
 
   setPageVisible(visible: boolean): void { this.pageVisible = visible; }
+
+  // 页面打开时要显示的重启中断提示：recover() 时还没有订阅者，事件发了也没人收到，所以存成可取的状态
+  interruptedNotice(sessionId: string): string | null {
+    return this.interrupted.has(sessionId) ? RESTART_NOTICE : null;
+  }
 
   private emit(ev: WebEvent): void {
     for (const l of this.listeners) {
@@ -452,8 +459,8 @@ export class BridgeDaemon {
     this.reg.enqueue(id, text, this.now(), origin);
     this.emit({ type: 'session', sessionId: id });
     // 排队提示：网页总能收到；飞书只在消息来自飞书时才回
-    const say = (t: string) => {
-      this.emit({ type: 'notice', sessionId: id, text: t });
+    const say = (t: string, webText = t) => {
+      this.emit({ type: 'notice', sessionId: id, text: webText });
       if (origin !== 'web') this.out(id, t);
     };
     const decision = decideDelivery(this.reg.getSession(id)!, this.now(), this.probes);
@@ -465,11 +472,12 @@ export class BridgeDaemon {
       const deskBusy = this.blocked.get(id) === 'desktop-busy';
       say(deskBusy
         ? '🖥️ 这个会话正在电脑上运行，已排队，等它跑完自动投递'
-        : '⏳ 已排队（并发已满或会话刚有活动），空闲后自动投递；/now 可强制投递');
+        : '⏳ 已排队（并发已满或会话刚有活动），空闲后自动投递；/now 可强制投递',
+        deskBusy ? undefined : '⏳ 已排队（并发已满或会话刚有活动），空闲后自动投递'); // 网页上没有 /now
       return { status: 'queued', reason: deskBusy ? 'desktop-busy' : 'concurrency' };
     }
     if (decision === 'queue-local-active') {
-      say('🖥️ 会话正在电脑上活跃，已排队（发送 /now 强制投递）');
+      say('🖥️ 会话正在电脑上活跃，已排队（发送 /now 强制投递）', '🖥️ 会话正在电脑上活跃，已排队，空闲后自动投递');
       return { status: 'queued', reason: 'desktop-busy' };
     }
     say('⏳ 会话忙碌中，已排队');
@@ -967,6 +975,7 @@ export class BridgeDaemon {
       { claudeBin: this.cfg.claudeBin, bridgePort: this.cfg.port, mcpEntry: this.mcpEntry, permissionMode: this.cfg.permissionMode, chrome: this.cfg.chrome },
     );
     this.handles.set(sessionId, handle);
+    this.interrupted.delete(sessionId);
     this.emit({ type: 'session', sessionId });
     // 续跑期间桌面可能把进程拉回来（用户点开了会话），空闲就再停掉，免得它加载写了一半的历史
     const respawnTimer = setInterval(() => {
