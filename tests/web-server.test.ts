@@ -1,0 +1,179 @@
+import { afterEach, beforeEach, expect, test } from 'vitest';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { Registry } from '../src/db.js';
+import { WebAuth } from '../src/web/auth.js';
+import { NotFoundError, type SessionView, type WebBackend, type WebEvent } from '../src/web/backend.js';
+import { WebServer } from '../src/web/server.js';
+
+const view: SessionView = {
+  id: 's1', title: '修复登录超时', project: 'api-server', projectDir: '/w/api-server',
+  status: 'idle', driver: null, preview: '改好了', lastAt: 1, queued: 0, pending: null,
+};
+
+let server: WebServer, auth: WebAuth, port: number, calls: any[], visible: boolean[], listeners: Set<(ev: WebEvent) => void>;
+let answerOk = true;
+
+function fakeBackend(): WebBackend {
+  return {
+    listSessions: project => { calls.push(['listSessions', project]); return { attention: [], running: [], pinned: [], recent: [view] }; },
+    listProjects: () => [{ dir: '/w/api-server', name: 'api-server', sessions: 1, running: 0, pending: 0 }],
+    getSession: id => (id === 's1' ? view : null),
+    history: (id, q) => {
+      if (id !== 's1') throw new NotFoundError('no session');
+      calls.push(['history', id, q]);
+      return { items: [], startCursor: 0, endCursor: 10, queued: [], session: view };
+    },
+    sendMessage: async (id, text) => { calls.push(['sendMessage', id, text]); return { status: 'started' }; },
+    newSession: async (dir, text) => { calls.push(['newSession', dir, text]); return { sessionId: 'new1' }; },
+    stop: id => { calls.push(['stop', id]); return '已请求终止'; },
+    answerPermission: (id, a) => { calls.push(['answer', id, a]); return answerOk; },
+    subscribe: l => { listeners.add(l); return () => listeners.delete(l); },
+    setPageVisible: v => { visible.push(v); },
+    onDeviceLogin: ua => { calls.push(['deviceLogin', ua]); },
+  };
+}
+
+type Res = { status: number; headers: http.IncomingHttpHeaders; text: string; json: any };
+function call(method: string, p: string, o: { body?: unknown; cookie?: string; origin?: string | null; host?: string } = {}): Promise<Res> {
+  return new Promise((resolve, reject) => {
+    const data = o.body === undefined ? undefined : JSON.stringify(o.body);
+    const headers: Record<string, string> = { host: o.host ?? `127.0.0.1:${port}` };
+    if (data !== undefined) headers['content-type'] = 'application/json';
+    if (method === 'POST' && o.origin !== null) headers.origin = o.origin ?? `http://127.0.0.1:${port}`;
+    if (o.cookie) headers.cookie = o.cookie;
+    const req = http.request({ host: '127.0.0.1', port, method, path: p, headers }, res => {
+      let text = '';
+      res.on('data', c => { text += c; });
+      res.on('end', () => {
+        let json: any = null;
+        try { json = JSON.parse(text); } catch { /* 非 JSON */ }
+        resolve({ status: res.statusCode!, headers: res.headers, text, json });
+      });
+    });
+    req.on('error', reject);
+    if (data !== undefined) req.write(data);
+    req.end();
+  });
+}
+
+async function login(host?: string): Promise<{ cookie: string; setCookie: string }> {
+  const r = await call('POST', '/api/login', { body: { token: auth.issueLoginToken() }, host, origin: host ? `https://${host}` : undefined });
+  expect(r.status).toBe(200);
+  const setCookie = String(r.headers['set-cookie']?.[0]);
+  return { cookie: setCookie.split(';')[0], setCookie };
+}
+
+beforeEach(async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-web-'));
+  fs.mkdirSync(path.join(dir, 'web'));
+  fs.writeFileSync(path.join(dir, 'web', 'index.html'), '<!doctype html><title>Bridge</title>');
+  fs.writeFileSync(path.join(dir, 'secret.txt'), 'top secret');
+  fs.writeFileSync(path.join(dir, 'lib.js'), 'export const x = 1;');
+  calls = []; visible = []; listeners = new Set(); answerOk = true;
+  auth = new WebAuth(new Registry(path.join(dir, 'db.sqlite')));
+  server = new WebServer({
+    backend: fakeBackend(), auth, publicUrl: 'https://bridge.example.com',
+    staticDir: path.join(dir, 'web'), vendor: { '/vendor/lib.js': path.join(dir, 'lib.js') }, heartbeatMs: 20,
+  });
+  port = await server.listen(0);
+});
+afterEach(async () => { await server.close(); });
+
+test('static files are public with security headers; the API needs a login', async () => {
+  const page = await call('GET', '/');
+  expect(page.status).toBe(200);
+  expect(page.text).toContain('<title>Bridge</title>');
+  expect(page.headers['content-security-policy']).toContain("default-src 'self'");
+  expect(page.headers['x-content-type-options']).toBe('nosniff');
+  expect((await call('GET', '/vendor/lib.js')).text).toContain('export const x');
+  expect((await call('GET', '/..%2fsecret.txt')).status).toBe(404);
+  expect((await call('GET', '/api/sessions')).status).toBe(401);
+});
+
+test('login with a one-time token sets an HttpOnly cookie; the token cannot be reused', async () => {
+  const token = auth.issueLoginToken();
+  const r = await call('POST', '/api/login', { body: { token } });
+  expect(r.status).toBe(200);
+  const setCookie = String(r.headers['set-cookie']?.[0]);
+  expect(setCookie).toMatch(/^bridge_device=[\w-]+; Path=\/; HttpOnly; SameSite=Strict; Max-Age=2592000$/);
+  expect(calls).toContainEqual(['deviceLogin', expect.any(String)]);
+  const cookie = setCookie.split(';')[0];
+  expect((await call('GET', '/api/sessions?project=%2Fw%2Fapi-server', { cookie })).json.recent[0].id).toBe('s1');
+  expect(calls).toContainEqual(['listSessions', '/w/api-server']);
+  expect((await call('POST', '/api/login', { body: { token } })).status).toBe(401);
+});
+
+test('every authenticated request re-issues the cookie, so the 30 days slide in the browser too', async () => {
+  const { cookie } = await login();
+  const r = await call('GET', '/api/sessions', { cookie });
+  expect(String(r.headers['set-cookie']?.[0])).toBe(`${cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000`);
+  expect((await call('GET', '/api/sessions', {})).headers['set-cookie']).toBeUndefined();
+});
+
+test('through the public host the cookie is Secure; unknown hosts and foreign origins are rejected', async () => {
+  const { setCookie, cookie } = await login('bridge.example.com');
+  expect(setCookie).toContain('; Secure');
+  expect((await call('GET', '/', { host: 'evil.example.com' })).status).toBe(403);
+  expect((await call('POST', '/api/sessions/s1/stop', { cookie, body: {}, origin: 'https://evil.example.com' })).status).toBe(403);
+  expect((await call('POST', '/api/sessions/s1/stop', { cookie, body: {}, origin: null })).status).toBe(403);
+  expect(calls.some(c => c[0] === 'stop')).toBe(false);
+});
+
+test('routes map onto the backend; errors become 400 / 404 / 409', async () => {
+  const { cookie } = await login();
+  expect((await call('POST', '/api/sessions/s1/messages', { cookie, body: { text: '继续' } })).json).toEqual({ status: 'started' });
+  expect(calls).toContainEqual(['sendMessage', 's1', '继续']);
+  expect((await call('POST', '/api/sessions/s1/messages', { cookie, body: { text: '  ' } })).status).toBe(400);
+  expect((await call('POST', '/api/sessions', { cookie, body: { projectDir: '/w/x', text: '开始' } })).json).toEqual({ sessionId: 'new1' });
+  expect((await call('POST', '/api/sessions/s1/stop', { cookie, body: {} })).json).toEqual({ message: '已请求终止' });
+  expect((await call('GET', '/api/sessions/s1/history?after=10', { cookie })).json.endCursor).toBe(10);
+  expect(calls).toContainEqual(['history', 's1', { before: undefined, after: 10 }]);
+  expect((await call('GET', '/api/sessions/nope/history', { cookie })).status).toBe(404);
+  expect((await call('GET', '/api/sessions/nope', { cookie })).status).toBe(404);
+  expect((await call('GET', '/api/sessions/s1', { cookie })).json.title).toBe('修复登录超时');
+  expect((await call('GET', '/api/projects', { cookie })).json[0].name).toBe('api-server');
+  expect((await call('GET', '/api/devices', { cookie })).json[0].current).toBe(true);
+
+  expect((await call('POST', '/api/permissions/r1', { cookie, body: { decision: 'allow' } })).status).toBe(200);
+  expect(calls).toContainEqual(['answer', 'r1', { decision: 'allow' }]);
+  expect((await call('POST', '/api/permissions/r1', { cookie, body: { choice: '方案 A' } })).status).toBe(200);
+  expect((await call('POST', '/api/permissions/r1', { cookie, body: { decision: 'maybe' } })).status).toBe(400);
+  answerOk = false;
+  expect((await call('POST', '/api/permissions/r1', { cookie, body: { decision: 'deny' } })).status).toBe(409);
+});
+
+test('logout clears this device; logout-all clears every device', async () => {
+  const a = await login();
+  const b = await login();
+  expect((await call('POST', '/api/logout', { cookie: a.cookie, body: {} })).status).toBe(200);
+  expect((await call('GET', '/api/sessions', { cookie: a.cookie })).status).toBe(401);
+  expect((await call('GET', '/api/sessions', { cookie: b.cookie })).status).toBe(200);
+  expect((await call('POST', '/api/logout-all', { cookie: b.cookie, body: {} })).status).toBe(200);
+  expect((await call('GET', '/api/sessions', { cookie: b.cookie })).status).toBe(401);
+});
+
+test('event stream delivers backend events; foreground follows visibility and the open stream', async () => {
+  const { cookie } = await login();
+  const chunks: string[] = [];
+  const req = http.get({ host: '127.0.0.1', port, path: '/api/events', headers: { cookie } }, res => {
+    expect(res.headers['content-type']).toContain('text/event-stream');
+    res.on('data', c => chunks.push(String(c)));
+  });
+  await new Promise(r => setTimeout(r, 50));
+  expect(visible).toEqual([]); // 还没上报可见
+  await call('POST', '/api/visibility', { cookie, body: { visible: true } });
+  expect(visible).toEqual([true]);
+  const other = await login();
+  await call('POST', '/api/visibility', { cookie: other.cookie, body: { visible: false } });
+  expect(visible).toEqual([true]); // 另一台设备在后台，不影响这台在前台的结论
+  for (const l of listeners) l({ type: 'activity', sessionId: 's1' });
+  await new Promise(r => setTimeout(r, 60));
+  expect(chunks.join('')).toContain('data: {"type":"activity","sessionId":"s1"}\n\n');
+  expect(chunks.join('')).toContain(': ping'); // 保活
+  req.destroy();
+  await new Promise(r => setTimeout(r, 50));
+  expect(visible).toEqual([true, false]); // 连接断开即不在前台
+});
