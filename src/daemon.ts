@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { parsePublicUrl, saveConfig, type BridgeConfig } from './config.js';
 import { Registry } from './db.js';
@@ -115,6 +116,7 @@ export class BridgeDaemon {
   private turnOrigin = new Map<string, MessageOrigin>();   // 正在跑的这一轮是谁发起的
   private pageVisible = false;                             // 手机网页是否在前台
   private interrupted = new Set<string>();                 // 上一轮被 daemon 重启中断、还没开始新一轮的会话
+  private shownImages = new Map<string, Set<string>>();    // 会话 -> 历史接口给网页列出过的本机图片（图片接口放行的依据之一）
 
   constructor(d: DaemonDeps) {
     this.cfg = d.cfg; this.reg = d.registry; this.feishu = d.feishu;
@@ -1292,10 +1294,44 @@ export class BridgeDaemon {
     const row = this.reg.getSession(sessionId)!;
     // 系统提示只跟首屏走：增量和往前翻页不重复带
     const notice = q.before == null && q.after == null ? this.interruptedNotice(sessionId) : null;
+    const page = readHistory(row.transcriptPath, q);
+    for (const it of page.items) {
+      if (it.kind !== 'assistant') continue;
+      const images = this.imagesIn(it.text);
+      if (!images.length) continue;
+      it.images = images;
+      let shown = this.shownImages.get(sessionId);
+      if (!shown) this.shownImages.set(sessionId, shown = new Set());
+      for (const p of images) shown.add(p);
+    }
     return {
-      ...readHistory(row.transcriptPath, q), queued: this.reg.queuedTexts(sessionId),
+      ...page, queued: this.reg.queuedTexts(sessionId),
       notices: notice ? [notice] : [], session: this.viewOf(sessionId)!,
     };
+  }
+
+  // 网页要显示回复里的本机图片。只放行「是图片、大小合规、并且这个会话的转录里出现过」的路径，
+  // 免得这个接口变成任意读本机文件的入口
+  webImage(sessionId: string, file: string): string {
+    if (!this.ensureRegistered(sessionId)) throw new NotFoundError('会话不存在');
+    const p = path.isAbsolute(file) ? this.imagesIn(file)[0] : undefined;
+    if (!p || p !== path.resolve(file)) throw new NotFoundError('图片不存在');
+    if (this.shownImages.get(sessionId)?.has(p) || this.transcriptMentions(sessionId, p)) return p;
+    throw new NotFoundError('图片不存在');
+  }
+
+  // 没拉过历史（比如 daemon 刚重启、页面还开着）时的依据：转录原文里有这个路径，写成 ~/ 开头的也算
+  private transcriptMentions(sessionId: string, p: string): boolean {
+    let raw: Buffer;
+    try { raw = fs.readFileSync(this.reg.getSession(sessionId)!.transcriptPath); } catch { return false; }
+    const home = os.homedir();
+    const forms = p.startsWith(home + path.sep) ? [p, '~' + p.slice(home.length)] : [p];
+    return forms.some(f => raw.includes(JSON.stringify(f).slice(1, -1))); // 转录是 JSON，路径按 JSON 转义后的样子找
+  }
+
+  // 一段文字里提到的本机图片（用户自己发来的那些不算）
+  private imagesIn(text: string): string[] {
+    return findImagePaths(text, { excludeDirs: [path.join(this.cfg.bridgeDir, 'images')] });
   }
 
   // 有设备登录了手机网页：在飞书里告诉 owner，不是本人操作能及时发现
@@ -1317,6 +1353,7 @@ export class BridgeDaemon {
       subscribe: listener => this.subscribe(listener),
       setPageVisible: visible => this.setPageVisible(visible),
       onDeviceLogin: ua => this.onDeviceLogin(ua),
+      image: (id, file) => this.webImage(id, file),
     };
   }
 
@@ -1334,7 +1371,7 @@ export class BridgeDaemon {
   // 回复里提到的本机图片：上传后作为图片消息发出（用户自己发来的图片不回传）。
   // 稍等片刻再发，让图片排在正文后面；失败时告知用户，正文不受影响
   private sendImagesIn(sessionId: string, text: string): void {
-    const paths = findImagePaths(text, { excludeDirs: [path.join(this.cfg.bridgeDir, 'images')] });
+    const paths = this.imagesIn(text);
     if (!paths.length) return;
     const to = this.to(sessionId);
     void (async () => {

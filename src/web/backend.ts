@@ -74,4 +74,6 @@ export interface WebBackend {
   subscribe(listener: (ev: WebEvent) => void): () => void;
   setPageVisible(visible: boolean): void;
   onDeviceLogin(userAgent: string): void;
+  /** 回复里提到的本机图片：校验通过返回要发送的文件路径；不是这个会话提到过的图片抛 NotFoundError */
+  image(sessionId: string, file: string): string;
 }

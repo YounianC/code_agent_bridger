@@ -17,6 +17,9 @@ const MIME: Record<string, string> = {
   '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',
   '.webmanifest': 'application/manifest+json',
 };
+const IMAGE_MIME: Record<string, string> = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp',
+};
 const SECURITY_HEADERS = {
   'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   'x-content-type-options': 'nosniff',
@@ -189,6 +192,15 @@ export class WebServer {
     res.end(data);
   }
 
+  // 回复里的本机图片。哪些路径可以发由后端把关，这里只管按图片类型发出去
+  private sendImage(res: http.ServerResponse, file: string): void {
+    const type = IMAGE_MIME[path.extname(file).toLowerCase()];
+    let data: Buffer;
+    try { if (!type) throw new Error('not an image'); data = fs.readFileSync(file); } catch { return this.json(res, 404, { error: 'not found' }); }
+    res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': type, 'cache-control': 'private, max-age=3600' });
+    res.end(data);
+  }
+
   private openStream(req: http.IncomingMessage, res: http.ServerResponse, cookie: string): void {
     res.writeHead(200, {
       ...SECURITY_HEADERS, 'content-type': 'text/event-stream; charset=utf-8',
@@ -252,6 +264,12 @@ export class WebServer {
       if (p === '/api/sessions') return this.json(res, 200, b.listSessions(url.searchParams.get('project') || undefined));
       if (p === '/api/projects') return this.json(res, 200, b.listProjects());
       if (p === '/api/devices') return this.json(res, 200, auth.devices(cookie));
+      const im = /^\/api\/sessions\/([^/]+)\/image$/.exec(p);
+      if (im) {
+        const file = url.searchParams.get('p');
+        if (!file) throw new BadRequestError('缺少图片路径');
+        return this.sendImage(res, b.image(decodeSegment(im[1]), file));
+      }
       const m = /^\/api\/sessions\/([^/]+)(\/history)?$/.exec(p);
       if (m) {
         const id = decodeSegment(m[1]);

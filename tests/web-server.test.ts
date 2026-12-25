@@ -35,6 +35,11 @@ function fakeBackend(): WebBackend {
     subscribe: l => { listeners.add(l); return () => listeners.delete(l); },
     setPageVisible: v => { visible.push(v); },
     onDeviceLogin: ua => { calls.push(['deviceLogin', ua]); },
+    image: (id, file) => {
+      calls.push(['image', id, file]);
+      if (id !== 's1' || !file.endsWith('chart.png')) throw new NotFoundError('no image');
+      return file;
+    },
   };
 }
 
@@ -94,6 +99,29 @@ test('static files are public with security headers; the API needs a login', asy
   expect((await call('GET', '/vendor/lib.js')).text).toContain('export const x');
   expect((await call('GET', '/..%2fsecret.txt')).status).toBe(404);
   expect((await call('GET', '/api/sessions')).status).toBe(401);
+});
+
+test('a session image is served to a logged-in device only, with an image content type', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-img-'));
+  const img = path.join(dir, 'chart.png');
+  fs.writeFileSync(img, 'PNGDATA');
+  const url = `/api/sessions/s1/image?p=${encodeURIComponent(img)}`;
+  expect((await call('GET', url)).status).toBe(401);
+  expect(calls.filter(c => c[0] === 'image')).toEqual([]);
+
+  const { cookie } = await login();
+  const ok = await call('GET', url, { cookie });
+  expect(ok.status).toBe(200);
+  expect(ok.headers['content-type']).toBe('image/png');
+  expect(ok.headers['x-content-type-options']).toBe('nosniff');
+  expect(ok.headers['cache-control']).toContain('private');
+  expect(ok.text).toBe('PNGDATA');
+  expect(calls).toContainEqual(['image', 's1', img]);
+
+  expect((await call('GET', `/api/sessions/s1/image?p=${encodeURIComponent(path.join(dir, 'secret.txt'))}`, { cookie })).status).toBe(404);
+  expect((await call('GET', '/api/sessions/s1/image', { cookie })).status).toBe(400);
+  fs.rmSync(img); // 后端放行了但文件已经不在
+  expect((await call('GET', url, { cookie })).status).toBe(404);
 });
 
 test('login with a one-time token sets an HttpOnly cookie; the token cannot be reused', async () => {

@@ -6,7 +6,7 @@ import { describeTool } from './progress.js';
 
 export type HistoryItem =
   | { kind: 'user'; text: string; at: number | null }
-  | { kind: 'assistant'; text: string; at: number | null }
+  | { kind: 'assistant'; text: string; at: number | null; images?: string[] } // images：回复里提到的本机图片（由 daemon 补上）
   | { kind: 'tools'; steps: string[]; at: number | null };
 
 export interface HistoryPage { items: HistoryItem[]; startCursor: number; endCursor: number }

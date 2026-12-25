@@ -1278,6 +1278,30 @@ test('web history returns transcript items plus queued messages; unknown session
   expect(daemon.webGetSession('nope')).toBeNull();
 });
 
+test('web history lists the local images a reply mentions, and only those can be fetched', async () => {
+  const out = path.join(dir, 'out');
+  fs.mkdirSync(out);
+  const shown = path.join(out, 'chart.png'), other = path.join(out, 'other.png'), notImage = path.join(out, 'notes.txt');
+  for (const f of [shown, other, notImage]) fs.writeFileSync(f, 'data');
+  const tp = transcript('s1', [userLine('画个图'), asstLine(`图片做好了：${shown}`), asstLine('没有图片的回复')]);
+  await startSession('s1', tp, '/p/app');
+
+  // 还没拉过历史也能取：依据是转录里出现过这个路径
+  expect(daemon.webImage('s1', shown)).toBe(shown);
+
+  const items = daemon.webHistory('s1', {}).items;
+  expect(items[1]).toMatchObject({ kind: 'assistant', images: [shown] });
+  expect(items[2]).not.toHaveProperty('images');
+  expect(daemon.webImage('s1', shown)).toBe(shown);
+
+  expect(() => daemon.webImage('s1', other)).toThrow();     // 存在，但这个会话没提到过
+  expect(() => daemon.webImage('s1', notImage)).toThrow();  // 不是图片
+  expect(() => daemon.webImage('s1', tp)).toThrow();        // 转录文件本身
+  expect(() => daemon.webImage('s1', 'chart.png')).toThrow();
+  expect(() => daemon.webImage('nope', shown)).toThrow();
+  expect(daemon.webBackend().image('s1', shown)).toBe(shown);
+});
+
 test('web history carries the restart notice on the first page only', async () => {
   const tp = transcript('s1', [userLine('a'), asstLine('b')]);
   await startSession('s1', tp, '/p/app');

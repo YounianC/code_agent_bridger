@@ -511,9 +511,28 @@ async function openChat(id) {
 
 const userNode = text => h('div', { class: 'msg user' }, h('div', { class: 'bubble' }, text));
 
+// 点图片看大图：在页面里盖一层显示，不开新标签（主屏幕应用和飞书内置浏览器里新标签会丢登录态）
+function viewImage(src, name) {
+  const close = () => layer.remove();
+  const layer = h('div', { class: 'viewer', role: 'dialog', 'aria-label': name, onclick: close }, h('img', { src, alt: name }));
+  document.body.append(layer);
+}
+
+// 回复里提到的本机图片：排在正文下面。文件已经不在了就换成一行说明
+function imageNodes(it) {
+  return (it.images || []).map(p => {
+    const name = p.split('/').pop();
+    const src = `/api/sessions/${encodeURIComponent(state.chat.id)}/image?p=${encodeURIComponent(p)}`;
+    const img = h('img', { src, alt: name, loading: 'lazy' });
+    const btn = h('button', { class: 'shot', type: 'button', 'aria-label': `查看图片 ${name}`, onclick: () => viewImage(src, name) }, img);
+    img.addEventListener('error', () => btn.replaceWith(h('div', { class: 'shot-missing' }, `🖼️ 图片打不开：${name}`)));
+    return btn;
+  });
+}
+
 function itemNode(it) {
   if (it.kind === 'user') return userNode(it.text);
-  if (it.kind === 'assistant') return h('div', { class: 'msg assistant' }, mdNode(it.text));
+  if (it.kind === 'assistant') return h('div', { class: 'msg assistant' }, mdNode(it.text), imageNodes(it));
   return h('details', { class: 'tools' },
     h('summary', {}, `已完成 ${it.steps.length} 步 · ${it.steps[it.steps.length - 1]}`),
     h('ul', {}, it.steps.map(s => h('li', {}, s))));

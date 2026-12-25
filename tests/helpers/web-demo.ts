@@ -39,7 +39,9 @@ function add(id: string, title: string, projectDir: string, minutesAgo: number, 
 }
 
 const u = (text: string): HistoryItem => ({ kind: 'user', text, at: now });
-const a = (text: string): HistoryItem => ({ kind: 'assistant', text, at: now });
+const a = (text: string, images?: string[]): HistoryItem => ({ kind: 'assistant', text, at: now, ...(images ? { images } : {}) });
+const demoImage = path.join(root, 'web', 'icon-180.png');       // 借用仓库里现成的图片
+const goneImage = path.join(root, 'web', 'deleted-chart.png');  // 不存在：演示图片打不开的样子
 const t = (...steps: string[]): HistoryItem => ({ kind: 'tools', steps, at: now });
 
 const permission: PendingView = { requestId: 'r_demo_1', kind: 'permission', toolName: 'Bash', preview: 'rm -rf dist && npm run build' };
@@ -66,6 +68,11 @@ add('s-pin', '重构支付回调', '/Users/demo/code/api-server', 180, [
 add('s-long', '梳理发布流程文档', '/Users/demo/code/docs-site', 1500,
   Array.from({ length: 80 }, (_, i) => (i % 2 ? a(`第 ${i} 条：这一步已经整理好了。`) : u(`第 ${i} 条：继续下一步`))));
 add('s-old', '升级依赖版本', '/Users/demo/code/docs-site', 4000, [u('把依赖升到最新'), a('已升级 12 个依赖，测试全部通过。')]);
+add('s-image', '画一张错误汇总图', '/Users/demo/code/docs-site', 30, [
+  u('发一张图片给我'),
+  a(`图片做好了，文件在：\n\n\`${demoImage}\``, [demoImage]),
+  a(`另一张已经被删掉了：${goneImage}`, [goneImage]),
+]);
 // 超宽内容：标题、预览要单行省略，表格和代码只在气泡内横向滚动
 add('s-wide', '把订单导出改成异步任务，顺便统一一下导出文件的命名规则和过期清理策略', '/Users/demo/code/docs-site', 5000, [
   u('https://example.com/' + 'very-long-path-segment-'.repeat(8)),
@@ -198,6 +205,10 @@ const backend: WebBackend = {
   subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
   setPageVisible(visible) { console.log(`页面在前台：${visible}`); },
   onDeviceLogin(ua) { console.log(`新设备登录：${ua}`); },
+  image(id, file) {
+    if (id !== 's-image' || (file !== demoImage && file !== goneImage)) throw new NotFoundError('图片不存在');
+    return file;
+  },
 };
 
 // 库文件位置固定：演示服务重启后登录态还在（会话数据是内存里的，重启即重置）
